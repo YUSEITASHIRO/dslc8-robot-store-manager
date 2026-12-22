@@ -1,0 +1,29 @@
+# 運営の配布物の行を含む生成物
+/configs/config.yaml
+/scripts/core/lib_mjlab.sh
+/scripts/core/run_dialogue.sh
+/src/dialogue_system/g1_realtime_dialogue.py
+/src/robot_adapter/mjlab_adapter.py
+
+# API キーと個人の設定
+configs/config.local.yaml
+configs/*.local.env
+configs/*.key
+configs/*.secret
+.env
+.env.*
+
+# モデルの重み
+data/models/*.pt
+data/models/*.onnx
+
+# 対話の記録
+data/eval/
+session_logs/
+*.log
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/

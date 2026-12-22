@@ -1,0 +1,12 @@
+{
+  "_note": "Robot position change for one turn, in metres, in the frame of the heading before the turn. Values are the robot's reported pose, because the prediction is used against that pose. 45 is interpolated between the measured 20 and 90, not measured.",
+  "_source": "data/eval/turn_check/20261106_175911.log (20), 20261106_180034.log (90)",
+  "turns": {
+    "20": {"forward": -0.01, "left": 0.12},
+    "-20": {"forward": 0.04, "left": 0.11},
+    "45": {"forward": -0.03, "left": 0.12, "interpolated": true},
+    "-45": {"forward": 0.11, "left": 0.14, "interpolated": true},
+    "90": {"forward": -0.06, "left": 0.12},
+    "-90": {"forward": 0.25, "left": 0.20}
+  }
+}

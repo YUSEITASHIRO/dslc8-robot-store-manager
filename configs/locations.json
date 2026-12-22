@@ -1,0 +1,117 @@
+{
+  "_comment": [
+    "店内の名前付き地点の唯一の出所。対話システム(src/dialogue_system/g1_realtime_dialogue.py)と",
+    "WebUI(webui/static/main.js)の両方がこのファイルを読む。以前は両側に同じ表を持って",
+    "手で揃えていた。ここを直せば両方が変わる。",
+    "座標は公式配布物 src/mjlab_ctrl/assets/store_layout.xml の什器実測値から導出した。",
+    "全点が床の青い円(grid_*)の実在する位置で、立入禁止域(genkan / 丸テーブル半径0.70m)の外。"
+  ],
+  "version": 2,
+  "derived_from": "src/mjlab_ctrl/assets/store_layout.xml (+ src/user_avatar/user_avatar.py _RECTS/_CYLS)",
+  "coordinate_system": {
+    "unit": "m",
+    "origin": "入口(玄関前) = ロボットの起動位置",
+    "x": "店の長手方向。0 = 入口、7 = 店奥(突き当たり手前)",
+    "y": "左右。+2 = 長い陳列棚(shelf_back)側、-2 = 観客側",
+    "yaw_deg": "0 = +x(店奥方向)、90 = +y(陳列棚側)、180 = 入口方向、-90 = 観客側"
+  },
+  "layout": {
+    "walkable_x": [0, 7],
+    "walkable_y": [-2, 2],
+    "walkable_points_count": 35,
+    "keepout_points": [[0, -1], [1, -1], [0, -2], [1, -2], [5, 0]],
+    "furniture": [
+      {"id": "shelf_back",  "type": "rect", "x0": 0.00, "x1": 7.50, "y0": 2.50, "y1": 3.40,
+       "note": "長い陳列棚。スマホ実機 disp_phone_b0..b9 が y=2.772、x=0.285..7.035 に 0.75m 間隔"},
+      {"id": "shelf_far",   "type": "rect", "x0": 7.50, "x1": 8.40, "y0": -0.50, "y1": 2.50,
+       "note": "突き当たりの棚。disp_phone_f0..f3 が x=7.772、y=-0.215/0.535/1.285/2.035"},
+      {"id": "genkan",      "type": "rect", "x0": -0.50, "x1": 1.50, "y0": -2.00, "y1": -0.50,
+       "note": "玄関。ロボットは立入不可(部長は通る)"},
+      {"id": "round_table", "type": "circle", "cx": 5.00, "cy": 0.00, "r": 0.70,
+       "note": "丸テーブル。床の赤い円 半径0.70m がそのまま立入禁止域。天板にスマホ(disp_phone_t0)とカード(disp_card_t0)"}
+    ]
+  },
+  "locations": [
+    {
+      "id": "entrance", "label": "入口", "x": 0, "y": 0, "facing": 180,
+      "note": "玄関前・座標原点でロボットの起動位置。扉のガラス越しに外から見えるのはここの正面だけ"
+    },
+    {
+      "id": "display_wall_front", "label": "陳列棚の入口側", "x": 1, "y": 2, "facing": 90,
+      "note": "長い陳列棚(shelf_back)の入口寄り。disp_phone_b0/b1 の正面で、入口ガラスから外に丸見えの区画"
+    },
+    {
+      "id": "display_wall_mid", "label": "陳列棚の中ほど", "x": 4, "y": 2, "facing": 90,
+      "note": "長い陳列棚の中央付近。disp_phone_b5 の正面"
+    },
+    {
+      "id": "display_wall_back", "label": "陳列棚の奥側", "x": 6, "y": 2, "facing": 90,
+      "note": "長い陳列棚の店奥寄り。disp_phone_b8 の正面で、入口からは死角"
+    },
+    {
+      "id": "far_shelf", "label": "突き当たりの棚", "x": 7, "y": 1, "facing": 0,
+      "note": "店の突き当たりの棚(shelf_far)。disp_phone_f2 の正面"
+    },
+    {
+      "id": "round_table", "label": "丸テーブル", "x": 4, "y": 0, "facing": 0,
+      "note": "丸テーブルの入口側 1.0m。天板にスマホとカードが置いてある。中心(5,0)は半径0.70mが立入禁止なのでここが最寄りの立ち位置"
+    },
+    {
+      "id": "store_back", "label": "店奥", "x": 7, "y": 0, "facing": 0,
+      "note": "突き当たり手前の店奥。入口の外からは完全に見えない"
+    },
+    {
+      "id": "aisle_center", "label": "中央通路", "x": 3, "y": 0, "facing": 0,
+      "note": "店の真ん中の通路。移動の中継点"
+    },
+    {
+      "id": "aisle_audience", "label": "観客側通路", "x": 3, "y": -1, "facing": 90,
+      "note": "観客側(-y)の通路の中ほど。什器が無く開けている"
+    },
+    {
+      "id": "aisle_audience_back", "label": "観客側通路の奥", "x": 6, "y": -1, "facing": 90,
+      "note": "観客側の通路の店奥寄り。客の動きの再現はここから audience_line_front へ歩く"
+    },
+    {
+      "id": "welcome_spot", "label": "出迎えの立ち位置", "x": 1, "y": 1, "facing": -50,
+      "note": "部長(1.5,0)の正面を塞がず奥棚側へ半歩逃がして斜めに正対する位置"
+    },
+    {
+      "id": "aisle_front", "label": "通路の入口側", "x": 2, "y": 0, "facing": 180,
+      "note": "玄関へ先導するとき部長を追い越させない位置で振り返って待つ／退店時に通路を空けて after_you_gesture を出す位置"
+    },
+    {
+      "id": "genkan_front", "label": "式台の前", "x": 2, "y": -1, "facing": 180,
+      "note": "部長に式台(0.8,-1.2)へ立ってもらい、自分は上がれないのでここから入口向きに正対する"
+    },
+    {
+      "id": "audience_line_front", "label": "歩道の見立て(入口寄り)", "x": 2, "y": -2, "facing": 90,
+      "note": "観客の目の前(y=-2)を歩道に見立てて客役をやり、ここで止まって奥棚側を向く"
+    },
+    {
+      "id": "table_side", "label": "丸テーブルの棚側", "x": 4, "y": 1, "facing": -35,
+      "note": "丸テーブル(5,0)の赤い円を指せる位置。にだん構えの「ふたつめ」(比較体験コーナー)をここで話す"
+    },
+    {
+      "id": "table_back", "label": "丸テーブルの奥側", "x": 6, "y": 0, "facing": 180,
+      "note": "赤い円を自動迂回する経路をゆっくり見せながら通過した先。入口側へ向き直る"
+    }
+  ],
+  "aliases": {
+    "door": "entrance", "entrance_door": "entrance", "front_door": "entrance",
+    "入口": "entrance", "入り口": "entrance", "入口の扉": "entrance",
+    "扉": "entrance", "ドア": "entrance", "玄関": "entrance",
+    "中央": "aisle_center", "店内中央": "aisle_center", "center": "aisle_center",
+    "奥": "store_back", "中央奥": "store_back", "center_back": "store_back",
+    "new_product": "display_wall_front",
+    "room_center": "round_table",
+    "left_shelf": "aisle_audience", "left_shelf_back": "aisle_audience_back",
+    "right_shelf": "display_wall_mid", "right_shelf_back": "display_wall_back",
+    "棚": "display_wall_mid", "陳列棚": "display_wall_mid",
+    "丸テーブル": "round_table", "テーブル": "round_table",
+    "式台": "genkan_front", "式台の前": "genkan_front", "玄関前": "genkan_front",
+    "歩道": "audience_line_front", "観客側": "audience_line_front",
+    "テーブル横": "table_side", "テーブルの棚側": "table_side", "赤い円": "table_side",
+    "テーブルの奥": "table_back", "出迎え": "welcome_spot"
+  }
+}

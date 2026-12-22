@@ -1,0 +1,24 @@
+#@org 1 1-5 +0
+  # Realtime API モデル名。APIキーのアカウント権限により使えるモデルが異なります。
+  #   gpt-4o-realtime-preview    — voice/VAD/audio_format をフル設定可（標準アカウント）
+  #   gpt-realtime-2             — GA版。voice/VAD/audio_format はモデルデフォルト
+  #   gpt-realtime-mini          — gpt-realtime-2 の軽量版
+  # 利用可能モデルの確認: python -c "import openai; [print(m.id) for m in openai.models.list() if 'realtime' in m.id]"
+#@org 1 9-20 +0
+
+vision:
+  enabled: false
+  camera_zmq: "tcp://localhost:5555"
+  camera: "ego_view"
+  detail: "low"  # low / auto / high
+  max_staleness_sec: 2.0
+
+bones:
+#@org 1 23-23 +0
+  # NOTE: 現在どのコードからも参照されていない設定値（デッドコンフィグ）。
+  # 実際の再生FPSは src/dialogue_system/g1_realtime_dialogue.py の SONIC_FPS=50
+  # が使われる。
+  # ここを変更しても再生速度には反映されないので注意。
+#@org 1 24-26 +0
+  gr00t_root: "../extern/GRooT-WholeBodyControl"
+  deploy_root: "../extern/GRooT-WholeBodyControl/gear_sonic_deploy"

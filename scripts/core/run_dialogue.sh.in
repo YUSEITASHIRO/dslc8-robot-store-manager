@@ -1,0 +1,177 @@
+#!/bin/bash
+set -uo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+# lib_mjlab.sh は MJLAB_REPO / KOBAS_REPO_ROOT を解決して export する。
+source "$HERE/lib_mjlab.sh"
+
+REPO="$KOBAS_REPO_ROOT"
+CONFIG="$REPO/configs/config.local.yaml"
+
+# ── 既存の dialogue プロセスのみ停止する ────────────────────────────────
+# ポート kill はしない。5557 を bind しているのはこのプロセス自身であり、
+# 5570/5571 は sim 側 (別マシンのこともある) のものだから。
+if pgrep -u "$USER" -f "g1_(realtime|live)_dialogue.py" &>/dev/null; then
+    echo "[run_dialogue] 既存の対話プロセスを停止します"
+    pkill -u "$USER" -f "g1_(realtime|live)_dialogue.py" 2>/dev/null || true
+    sleep 1
+fi
+
+#@org 3 5-9 +0
+
+# ── Python の決定 ───────────────────────────────────────────────────────
+# 対話プロセスは (a) openai/pyaudio 等の対話系依存 と (b) mjlab_ctrl.api
+# (mujoco / unitree_sdk2py / zmq) の両方を import する。まず候補を順に試し、
+# **実際に mjlab_ctrl.api を import できるもの**を選ぶ。
+# 公式手順の venv (`python3.10 -m venv .venv` + build_mjlab.sh) は
+# lib_mjlab.sh の mjlab_resolve_py が既に見ているので、それにも乗る。
+_can_run() {
+    [ -x "$1" ] || return 1
+    MJLAB_REPO="$MJLAB_REPO" "$1" -c "
+import os, sys
+sys.path.insert(0, os.path.join(os.environ['MJLAB_REPO'], 'src'))
+import zmq, numpy
+from mjlab_ctrl.api import Robot
+" >/dev/null 2>&1
+}
+
+PYTHON=""
+for _cand in \
+    "${ROBOT_DIALOGUE_PY:-}" \
+    "$MJLAB_REPO/.venv/bin/python" \
+    "/tmp/dslc8_store_manager_venv/bin/python" \
+    "$HOME/miniconda3/envs/g1_deploy/bin/python" \
+    "$HOME/anaconda3/envs/g1_deploy/bin/python" \
+    "$(command -v python3 || true)"
+do
+    [ -n "$_cand" ] || continue
+    if _can_run "$_cand"; then PYTHON="$_cand"; break; fi
+done
+
+if [ -z "$PYTHON" ]; then
+    # 最後の手段: lib_mjlab.sh の判定 (mujoco + unitree_sdk2py) に委ねる。
+    mjlab_require_py
+    PYTHON="$MJLAB_PY_RESOLVED"
+    echo "[run_dialogue] ⚠ mjlab_ctrl.api を import できる python を自動判定できず、"
+    echo "               lib_mjlab.sh の判定結果を使います: $PYTHON"
+    echo "               失敗する場合は ROBOT_DIALOGUE_PY=/path/to/python を指定してください。"
+fi
+echo "[run_dialogue] python : $PYTHON"
+
+
+# config.local.yaml の読み出しには pyyaml が要る。$PYTHON に無い環境もあるので
+# yaml を import できる方を使う（対話本体を動かす python とは別で構わない）。
+YAML_PY="$PYTHON"
+"$YAML_PY" -c "import yaml" >/dev/null 2>&1 || YAML_PY="$(command -v python3 || true)"
+if ! "$YAML_PY" -c "import yaml" >/dev/null 2>&1; then
+    echo "エラー: pyyaml が入った python がありません ($CONFIG を読めません)"
+    exit 1
+fi
+
+export OPENAI_API_KEY=$("$YAML_PY" -c "
+import sys, yaml
+with open(sys.argv[1], encoding='utf-8') as f:
+#@org 3 14-15 +0
+" "$CONFIG")
+
+export OPENAI_REALTIME_MODEL=$("$YAML_PY" -c "
+import sys, yaml
+with open(sys.argv[1], encoding='utf-8') as f:
+#@org 3 21-22 +0
+" "$CONFIG")
+
+#@org 3 25-29 +0
+
+# ── 新スタックへ渡す環境変数 ────────────────────────────────────────────
+#   MJLAB_HOST は Robot.attach(host=...) にそのまま渡る。sim が別マシン
+#   (本番は運営 PC) のときは必ず設定すること。
+export MJLAB_HOST="${MJLAB_HOST:-127.0.0.1}"
+export MJLAB_SPEED="${MJLAB_SPEED:-L4}"
+export MJLAB_REPO
+echo "[run_dialogue] MJLAB_HOST=$MJLAB_HOST  MJLAB_SPEED=$MJLAB_SPEED"
+echo "[run_dialogue] MJLAB_REPO=$MJLAB_REPO"
+echo "[run_dialogue] 指令 UDP 5570 / テレメトリ UDP 5571(排他) / GT ZMQ 5560 / カメラ ZMQ 5555"
+echo "[run_dialogue] 姿勢再配信 ZMQ 5557 (WebUI が購読)"
+
+if command -v pulseaudio &>/dev/null && ! LC_ALL=C pactl info &>/dev/null; then
+    echo "[run_dialogue] PulseAudio が起動していないので起動します"
+    pulseaudio --start --exit-idle-time=-1 2>/dev/null || true
+    sleep 2
+fi
+if command -v pactl &>/dev/null; then
+    # LC_ALL=C は保険。pactl は日本語ロケールでも項目名を英訳しないので現状は
+    #   不要だが、将来訳された場合にここが静かに空になるのを防ぐ。
+    # XDG_RUNTIME_DIR が無い環境では socket が $HOME/tmp/pulse-*/native という
+    #   非標準の場所にできるため、PULSE_SERVER の設定自体は必須。
+    _PULSE_SOCK=$(LC_ALL=C pactl info 2>/dev/null | grep "Server String" | sed 's/Server String: //')
+    if [ -n "$_PULSE_SOCK" ]; then
+        export PULSE_SERVER="$_PULSE_SOCK"
+    fi
+fi
+
+cd "$REPO/src/dialogue_system"
+
+case "${ROBOT_DIALOGUE_BACKEND:-realtime}" in
+    live)     DIALOGUE_SCRIPT="g1_live_dialogue.py" ;;
+    realtime) DIALOGUE_SCRIPT="g1_realtime_dialogue.py" ;;
+    *) echo "エラー: ROBOT_DIALOGUE_BACKEND=$ROBOT_DIALOGUE_BACKEND (live | realtime)"; exit 1 ;;
+esac
+echo "[run_dialogue] 対話スクリプト: $DIALOGUE_SCRIPT (ROBOT_DIALOGUE_BACKEND=${ROBOT_DIALOGUE_BACKEND:-realtime})"
+
+# ログファイルを毎回リセット（bridge.py の --dialogue-log でリアルタイム表示）
+DIALOGUE_LOG="${HOME}/dialogue.log"
+> "$DIALOGUE_LOG"
+
+_yolo_setup() {
+    if [ "${ROBOT_DETECT_BACKEND:-auto}" = "off" ] || [ "${ROBOT_YOLO_AUTOINSTALL:-1}" != "1" ]; then
+        echo "[run_dialogue] YOLO 自動導入はスキップ (ROBOT_DETECT_BACKEND=${ROBOT_DETECT_BACKEND:-auto} / ROBOT_YOLO_AUTOINSTALL=${ROBOT_YOLO_AUTOINSTALL:-1})"
+        return
+    fi
+    local ver
+    ver=$("$PYTHON" -c "import ultralytics; print(ultralytics.__version__)" 2>/dev/null || true)
+    if [ -n "$ver" ]; then
+        echo "[run_dialogue] YOLO(ultralytics) 導入済み: v${ver}"
+        return
+    fi
+    echo "[run_dialogue] YOLO(ultralytics) を導入します(初回のみ・数分。ログ: ~/yolo_install.log)..."
+    if "$PYTHON" -m pip install ultralytics >>"$HOME/yolo_install.log" 2>&1; then
+        ver=$("$PYTHON" -c "import ultralytics; print(ultralytics.__version__)" 2>/dev/null || true)
+        echo "[run_dialogue] ultralytics 導入完了: v${ver:-不明}"
+    else
+        echo "[run_dialogue] ⚠ ultralytics の導入に失敗 — 検知は HOG/無効へ縮退します"
+        echo "[run_dialogue]   原因(~/yolo_install.log 末尾):"
+        tail -5 "$HOME/yolo_install.log" 2>/dev/null | sed 's/^/[run_dialogue]   /' || true
+    fi
+}
+_yolo_setup 2>&1 | tee -a "$DIALOGUE_LOG"
+
+_say() { echo "$*"; echo "$*" >> "$DIALOGUE_LOG"; }
+_py_compat_setup() {
+    if ! "$PYTHON" -c "import _bz2, _lzma" >/dev/null 2>&1; then
+        export PYTHONPATH="$REPO/scripts/compat/pystub${PYTHONPATH:+:$PYTHONPATH}"
+        _say "[run_dialogue] Python に _bz2/_lzma が無い(pyenv ビルド起因) — scripts/compat/pystub を PYTHONPATH に追加"
+    fi
+    export YOLO_AUTOINSTALL=False
+    if "$PYTHON" -c "import torchvision" >/dev/null 2>&1; then
+        _say "[run_dialogue] torchvision import OK — YOLO 推論可 (PYTHONPATH=${PYTHONPATH:-<未設定>})"
+    else
+        _say "[run_dialogue] ⚠ torchvision を import できない — YOLO は動かず HOG へ縮退します"
+    fi
+    if [ -f "$REPO/data/models/avatar_yolov8n.pt" ]; then
+        _say "[run_dialogue] 部長アバター専用 YOLO: data/models/avatar_yolov8n.pt"
+    else
+        _say "[run_dialogue] ⚠ data/models/avatar_yolov8n.pt が無い — COCO の yolov8n では CG アバターは検出できない"
+    fi
+}
+_py_compat_setup
+
+while true; do
+    PYTHONUNBUFFERED=1 PYTHONUTF8=1 PYTHONIOENCODING=utf-8 "$PYTHON" "$DIALOGUE_SCRIPT" "$@" 2>&1 | tee -a "$DIALOGUE_LOG"
+    EXIT_CODE="${PIPESTATUS[0]}"
+    # SIGINT(130) / SIGTERM(143) / SIGKILL(137) は意図的な終了 → ループ終了
+    if [ "$EXIT_CODE" -eq 130 ] || [ "$EXIT_CODE" -eq 143 ] || [ "$EXIT_CODE" -eq 137 ]; then
+        break
+    fi
+    echo "[run_dialogue] exited rc=$EXIT_CODE — restarting in 3s..."
+    sleep 3
+done

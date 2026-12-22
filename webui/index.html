@@ -1,0 +1,798 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>G1 Robot Dialogue Monitor</title>
+<style>
+/* ─── Reset & Base ─────────────────────────────────────────────────────────── */
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+:root {
+  --bg:       #0d1117;
+  --surface:  #161b22;
+  --border:   #30363d;
+  --text:     #e6edf3;
+  --muted:    #8b949e;
+  --green:    #3fb950;
+  --blue:     #58a6ff;
+  --orange:   #d29922;
+  --red:      #f85149;
+  --purple:   #bc8cff;
+  --yellow:   #e3b341;
+  --panel-h:  260px;
+  --radius:   8px;
+  --mono:     "JetBrains Mono", "Fira Code", "Consolas", monospace;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* ─── Header ────────────────────────────────────────────────────────────────── */
+header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 16px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+#shutdown-btn {
+  margin-left: auto;
+  background: #3d1f1f;
+  color: #ff7b7b;
+  border: 1px solid #7d3030;
+  border-radius: 6px;
+  padding: 4px 14px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+#shutdown-btn:hover { background: #5c2a2a; }
+#shutdown-overlay {
+  display: none; position: fixed; inset: 0;
+  background: rgba(13,17,23,0.97); z-index: 2000;
+  align-items: center; justify-content: center; flex-direction: column;
+  gap: 16px; color: var(--text); font-size: 15px;
+}
+#shutdown-overlay.active { display: flex; }
+
+#mic-overlay {
+  display: none; position: fixed; inset: 0;
+  background: rgba(13,17,23,0.85); z-index: 1900; cursor: pointer;
+  align-items: center; justify-content: center; flex-direction: column;
+  gap: 12px; color: var(--text); font-size: 18px; text-align: center;
+}
+#mic-overlay.active { display: flex; }
+
+header h1 {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  letter-spacing: 0.04em;
+}
+
+.dot {
+  width: 10px; height: 10px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.dot.online  { background: var(--green); box-shadow: 0 0 6px var(--green); }
+.dot.offline { background: var(--red);   box-shadow: 0 0 6px var(--red); }
+
+#status-text { color: var(--muted); font-size: 11px; }
+
+#phase-badge {
+  margin-left: auto;
+  padding: 2px 10px;
+  border-radius: 12px;
+  background: #607d8b;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  transition: background 0.4s;
+}
+
+/* ─── Main grid ─────────────────────────────────────────────────────────────── */
+main {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  grid-template-rows: var(--panel-h) 1fr 340px;  /* 下段はMapを大きく見せるため少し高くする */
+  gap: 6px;
+  padding: 6px;
+  overflow: hidden;
+}
+
+/* ─── Panel card ─────────────────────────────────────────────────────────────── */
+.panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.panel-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  background: rgba(255,255,255,0.03);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.panel-header .title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.panel-header .badge {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--muted);
+}
+
+/* ─── Terminal panels (Row 1) ───────────────────────────────────────────────── */
+.log-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 6px 10px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+
+.log-line {
+  white-space: pre-wrap;
+  word-break: break-all;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.6;
+}
+.log-line.log-start  { color: var(--green); }
+.log-line.log-error  { color: var(--red); }
+.log-line.log-warn   { color: var(--orange); }
+.log-line.log-motion { color: var(--blue); }
+.log-line.log-phase  { color: var(--purple); }
+.log-line.log-vision { color: var(--yellow); }
+
+/* ─── Camera + Transcript + Map row (Row 2, spans full width via sub-grid) ── */
+
+.row-main {
+  grid-column: 1 / -1;
+  grid-row: 2 / 4;
+  display: grid;
+  grid-template-columns: 1.1fr 0.95fr 0.95fr;
+  grid-template-rows: 1fr 340px;
+  gap: 6px;
+  min-height: 0;
+  overflow: hidden;
+}
+.panel-pov      { grid-column: 1; grid-row: 1; }
+.panel-userview { grid-column: 1; grid-row: 2; }
+.panel-motion   { grid-column: 2; grid-row: 1; }
+.panel-voice    { grid-column: 3; grid-row: 1; }
+.panel-map      { grid-column: 2 / 4; grid-row: 2; }
+
+/* grid 直下アイテムのデフォルト min-height: auto を解除 */
+main > *, .row-main > .panel { min-height: 0; }
+
+.cam-body {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #000;
+  position: relative;
+  overflow: hidden;
+}
+
+.cam-body img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.cam-body .no-signal {
+  color: var(--muted);
+  font-size: 11px;
+  position: absolute;
+}
+
+/* ─── 部長操作パネル（開発・デバッグ専用） ────────────────────────────────── */
+/* 対話プログラムには一切繋がっていない。人間が WebUI から部長を動かすだけ。 */
+.user-ctl {
+  flex-shrink: 0;
+  border-top: 1px solid var(--border);
+  padding: 5px 8px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  background: rgba(255,255,255,0.02);
+}
+.user-ctl-warn {
+  font-size: 9.5px;
+  line-height: 1.35;
+  color: var(--orange);
+  border-left: 2px solid var(--orange);
+  padding-left: 5px;
+}
+.user-ctl-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.user-ctl-row label { font-size: 10px; color: var(--muted); }
+.user-ctl button {
+  padding: 3px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: rgba(255,255,255,0.06);
+  color: var(--fg, #e6edf3);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.user-ctl button:hover:not(:disabled) { background: rgba(255,255,255,0.14); }
+.user-ctl button:disabled { opacity: 0.35; cursor: not-allowed; }
+.user-ctl button.danger { border-color: var(--red); color: var(--red); }
+.user-ctl select, .user-ctl input {
+  background: rgba(255,255,255,0.06);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  color: inherit;
+  font-size: 10.5px;
+  padding: 3px 5px;
+}
+.user-ctl input[type="number"] { width: 64px; }
+.user-ctl-status { font-size: 10px; color: var(--muted); line-height: 1.4; }
+.user-ctl-keys { font-size: 10px; color: var(--muted); }
+.user-ctl.key-active { outline: 1px solid var(--green); outline-offset: -1px; }
+.user-ctl-status.ng { color: var(--red); }
+.user-ctl-status.ok { color: var(--green); }
+
+.vis-badge {
+  position: absolute;
+  bottom: 6px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 2px 8px;
+  border-radius: 10px;
+  font-size: 10px;
+  font-weight: 700;
+  pointer-events: none;
+}
+/* 部長検出バッジ（Robot POV パネル）。値は VLM 推定なので、
+   「検出中」でも真値ではないことが分かる文言にすること。 */
+.vis-badge.visible { background: rgba(63,185,80,0.85); color: #fff; }
+
+/* 機械的画像検知(YOLO/HOG)の枠と状態バッジ。
+   canvas は <img> の表示矩形に JS が重ねる(object-fit: contain なので
+   img 要素の矩形 = 実際に映像が描かれている矩形)。 */
+.det-overlay {
+  position: absolute;
+  left: 0; top: 0;
+  pointer-events: none;
+  display: none;
+}
+.det-badge {
+  position: absolute;
+  left: 8px; bottom: 8px;
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 10px;
+  background: rgba(0,0,0,0.6);
+  color: #9aa4b2;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.det-badge.found   { background: rgba(63,185,80,0.85); color: #fff; }
+.det-badge.missing { background: rgba(210,153,34,0.85); color: #fff; }
+.det-badge.off     { background: rgba(248,81,73,0.75); color: #fff; }
+.vis-badge.hidden  { background: rgba(248,81,73,0.85);  color: #fff; }
+.vis-badge.stale   { background: rgba(210,153,34,0.85); color: #fff; }
+
+/* Map: ロボット→部長ラインの整合色（ロボットが部長へ正対しているとき緑） */
+.map-distance.aligned { stroke: #3fb950 !important; }
+
+/* ロボット状態バッジ（案内中/到着/向き直り、Motionパネル） */
+.robot-state {
+  border-top: 1px solid var(--border);
+  padding: 4px 8px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--fg-dim, #9aa0a6);
+}
+.robot-state.active { color: var(--blue); font-weight: 600; }
+.robot-state.arrived { color: var(--green); font-weight: 600; }
+
+/* 部長の推定位置・向き情報（Motionパネル下部）。
+   常に「推定」と分かる見た目にする（真値は競技設計上取得できない）。 */
+.user-status {
+  border-top: 1px solid var(--border);
+  padding: 6px 8px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--orange);
+  white-space: pre-line;
+}
+.user-status.absent { color: var(--muted); }
+.user-status.stale  { color: var(--yellow); }
+
+/* ─── 内省: 審査カバレッジ ─────────────────────────────────────── */
+#insight-box {
+  border-top: 1px solid var(--border);
+  padding: 6px 8px;
+  font-size: 11px;
+}
+.insight-title { color: var(--muted); margin-bottom: 4px; }
+#insight-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+.insight-chip {
+  padding: 1px 6px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  cursor: default;
+  white-space: nowrap;
+}
+.insight-chip.ok      { color: var(--green);  border-color: var(--green); }
+.insight-chip.todo    { color: var(--red);    border-color: var(--red); }
+.insight-chip.coached { color: var(--yellow); border-color: var(--yellow); }
+/* state=video: ログ判定外(動画で確認)。既定の灰色のまま */
+#insight-advice {
+  margin-top: 4px;
+  color: var(--purple);
+  line-height: 1.4;
+  white-space: pre-line;
+}
+
+/* 配信が存在しないカメラパネルの説明。「壊れて真っ黒」ではなく
+   「そもそも配信が無い」ことが読んで分かる見た目にする。 */
+.cam-unavailable {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 10px 18px;
+  text-align: center;
+  background: repeating-linear-gradient(
+      -45deg, #14181f 0 12px, #171c24 12px 24px);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.7;
+}
+.cam-unavailable .cam-unavailable-title {
+  color: var(--orange);
+  font-size: 12px;
+  font-weight: 700;
+}
+.cam-unavailable .cam-unavailable-note { color: #6e7681; font-size: 10px; }
+
+/* transcript */
+#transcript {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+
+.bubble {
+  display: flex;
+  flex-direction: column;
+  max-width: 90%;
+}
+.bubble.user      { align-self: flex-end; align-items: flex-end; }
+.bubble.assistant { align-self: flex-start; }
+
+.bubble-label {
+  font-size: 9px;
+  color: var(--muted);
+  margin-bottom: 2px;
+}
+
+.bubble-text {
+  padding: 5px 9px;
+  border-radius: 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  word-break: break-all;
+}
+.bubble.user      .bubble-text { background: #1f4a7a; color: var(--text); border-bottom-right-radius: 2px; }
+.bubble.assistant .bubble-text { background: #1f3a1f; color: var(--text); border-bottom-left-radius: 2px; }
+
+.bubble-time {
+  font-size: 9px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+/* ─── ライブ音声認識インジケーター ─────────────────────────────────────────── */
+#interim-box {
+  padding: 3px 10px 6px;
+  font-size: 11px;
+  color: var(--blue);
+  font-style: italic;
+  flex-shrink: 0;
+  min-height: 20px;
+  opacity: 0.75;
+  white-space: pre-wrap;
+  word-break: break-all;
+  border-top: 1px solid transparent;
+  transition: border-color 0.2s;
+}
+#interim-box:not(:empty) {
+  border-top-color: var(--border);
+}
+
+/* ─── Motion + Controls row (Row 3) ──────────────────────────────────────── */
+
+/* ─── Map panel ───────────────────────────────────────────────────────────── */
+.map-body {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #0d1117;
+  overflow: hidden;
+  position: relative;
+}
+
+#map-svg { width: 100%; height: 100%; }
+.map-floor { fill: #f0c070; }
+/* 物理的な壁は無い。床に引かれた境界ラインだけ（store_layout.xml の boundary_*）。*/
+.map-boundary { fill: #e8d84a; stroke: none; }
+.map-obstacle { fill: #ffffff; stroke: #8a7a6a; stroke-width: 1.5; }
+.map-genkan { fill: #d8d8d8; stroke: #8a7a6a; stroke-width: 1.5; }
+.map-table { fill: #ffffff; stroke: #8a7a6a; stroke-width: 1.5; }
+/* 丸テーブルの立入禁止円 r=0.70m（sim の床に赤く描いてあるものと同じ）。*/
+.map-keepout { fill: rgba(192,57,43,0.18); stroke: #c0392b; stroke-width: 1;
+               stroke-dasharray: 5,4; }
+/* 移動先候補の青い円（床のマーカー 35 点）。*/
+.map-grid-point { fill: rgba(26,153,255,0.45); }
+.map-location { fill: #6a5a4a; }
+.map-location-label { fill: #4a3a30; font-size: 13px; font-weight: 600; }
+.map-label-red { fill: #c0392b; font-size: 14px; font-weight: 700; }
+.map-label-muted { fill: #7a6a5a; font-size: 13px; }
+.map-robot { fill: var(--blue); stroke: #fff; stroke-width: 1.5; }
+.map-robot-heading { stroke: var(--blue); stroke-width: 3; }
+/* 歩行予定経路（A* 計画）。goto 前に配信され、歩行終了で消える */
+.map-nav-path { fill: none; stroke: var(--blue); stroke-width: 3;
+                stroke-dasharray: 10 8; stroke-linecap: round; opacity: 0.75; }
+/* 部長は**推定値**。真値のロボットと見分けがつくよう、塗りつぶさず破線の輪郭に
+   する（rgba は薄く）。古くなったら .map-user-stale で更に薄くする。 */
+.map-user { fill: rgba(210,153,34,0.25); stroke: var(--orange); stroke-width: 2;
+            stroke-dasharray: 4,3; }
+.map-user-heading { stroke: var(--orange); stroke-width: 2; stroke-dasharray: 4,3; }
+#map-user.stale { opacity: 0.35; }
+.map-user-uncertainty { fill: rgba(210,153,34,0.10); stroke: var(--orange);
+                        stroke-width: 1; stroke-dasharray: 3,4; }
+.map-user-tag { fill: var(--orange); font-size: 11px; font-weight: 700; }
+.map-distance { stroke: #6a5a4a; stroke-width: 1.5; stroke-dasharray: 4,4; }
+.map-distance-label { fill: #6a5a4a; font-size: 10px; }
+
+#motion-current {
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--blue);
+  padding: 8px 12px;
+  transition: color 0.2s;
+}
+
+#motion-current.flash { color: var(--green); }
+
+/* モーション履歴の日本語説明（具体的に何の動作か） */
+.motion-desc { color: var(--fg-dim, #9aa0a6); font-size: 10px; margin-left: 4px; }
+
+#motion-history {
+  flex: 1;
+  overflow-y: auto;
+  padding: 4px 10px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+
+.motion-row {
+  display: flex;
+  justify-content: space-between;
+  padding: 2px 0;
+  color: var(--muted);
+  font-size: 11px;
+  border-bottom: 1px solid rgba(48,54,61,0.5);
+}
+.motion-row.active { color: var(--blue); font-weight: 700; }
+.motion-name { flex: 1; }
+.motion-ts   { color: var(--muted); font-size: 10px; }
+
+
+/* ─── Scrollbar ──────────────────────────────────────────────────────────── */
+::-webkit-scrollbar { width: 4px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--border); border-radius: 2px; }
+
+/* ─── Animations ─────────────────────────────────────────────────────────── */
+@keyframes fadeIn {
+  from { opacity: 0; transform: translateY(4px); }
+  to   { opacity: 1; transform: none; }
+}
+.bubble { animation: fadeIn 0.2s ease; }
+
+/* ─── Test Overlay ───────────────────────────────────────────────────────── */
+#test-overlay {
+  display: none;
+  position: fixed; inset: 0;
+  background: rgba(13,17,23,0.96);
+  z-index: 1000;
+  align-items: center; justify-content: center;
+}
+#test-overlay.active { display: flex; }
+
+.test-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 28px 32px;
+  min-width: 420px; max-width: 560px; width: 90%;
+}
+.test-card h2 {
+  font-size: 14px; font-weight: 700; color: var(--text);
+  margin-bottom: 18px; letter-spacing: 0.04em;
+}
+
+.test-step-row {
+  display: flex; align-items: center; gap: 8px;
+  padding: 5px 8px; border-radius: 6px;
+  font-size: 11px; color: var(--muted); margin-bottom: 3px;
+  transition: background 0.2s, color 0.2s;
+}
+.test-step-row.running { background: rgba(88,166,255,0.1); color: var(--blue); }
+.test-step-row.ok      { color: var(--green); }
+.test-step-row.fail    { color: var(--red); }
+.test-step-row.skip    { color: var(--muted); opacity: 0.6; }
+
+.test-icon { flex-shrink: 0; width: 18px; text-align: center; }
+.test-name { font-weight: 600; flex: 1; }
+.test-detail { font-size: 10px; color: var(--muted); max-width: 200px;
+               overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+#test-status-box {
+  margin-top: 14px; padding: 10px 14px;
+  background: var(--bg); border: 1px solid var(--border);
+  border-radius: 8px; color: var(--muted); font-size: 12px;
+  min-height: 40px; line-height: 1.7; word-break: break-all;
+}
+
+@keyframes spin { to { transform: rotate(360deg); } }
+.spin { display: inline-block; animation: spin 0.9s linear infinite; }
+</style>
+</head>
+<body>
+
+<!-- ─── Header ─────────────────────────────────────────────────────────────── -->
+<header>
+  <div id="status-dot" class="dot offline"></div>
+  <h1>🤖 G1 Robot Dialogue Monitor</h1>
+  <span id="status-text">Connecting…</span>
+  <span id="phase-badge">—</span>
+  <!-- 配信中の版。古い bridge が残っていないかを画面で確かめられるようにする
+。 -->
+  <span id="webui-version" title="bridge が配信している版">—</span>
+  <!-- 予選セッション: idle のままだと対話は始まらず無音。 -->
+  <span id="qual-badge" title="運営 sim の対話セッション状態" style="margin-left:10px;padding:3px 10px;border-radius:4px;background:#333;color:#ffb347;font-size:14px;font-variant-numeric:tabular-nums">予選 — (sim の予選セッション待ち)</span>
+  <button id="btn-sysreset" title="運営のシステムリセット: ロボットと部長を初期配置へ戻し、アナウンスの後に対話が始まる (reset.bat と同じ)" style="margin-left:6px;font-size:12px">🔄 システムリセット(対話開始)</button>
+  <button id="shutdown-btn" onclick="requestShutdown()" title="全プロセスを終了してシステムをシャットダウン">⏻ 終了</button>
+</header>
+
+<!-- ─── Main ───────────────────────────────────────────────────────────────── -->
+<main>
+
+  <!-- Row 1: Terminal A (Simulator) -->
+  <div class="panel">
+    <div class="panel-header">
+      <span class="title">📺 Terminal — Simulator</span>
+      <button id="sim-ctrl-btn" onclick="controlProcess('sim')"
+        style="margin-left:auto;padding:3px 10px;border-radius:6px;border:none;cursor:pointer;font-size:11px;font-weight:600;background:var(--red);color:#fff;">
+        ⏹ 停止
+      </button>
+    </div>
+    <div class="log-body" id="log-sim"></div>
+  </div>
+
+  <!-- Row 1: Terminal B (Dialogue System) -->
+  <div class="panel">
+    <div class="panel-header">
+      <span class="title">📺 Terminal — Dialogue System</span>
+      <button id="dial-ctrl-btn" onclick="controlProcess('dialogue')"
+        style="margin-left:auto;padding:3px 10px;border-radius:6px;border:none;cursor:pointer;font-size:11px;font-weight:600;background:var(--red);color:#fff;">
+        ⏹ 停止
+      </button>
+    </div>
+    <div class="log-body" id="log-dial"></div>
+  </div>
+
+  <!-- Rows 2-3: Robot POV(左・縦2行) + Motion/Voice(右上) + Map(右下) -->
+  <div class="row-main">
+
+
+    <div class="panel panel-pov">
+      <div class="panel-header">
+        <span class="title">🤖 Robot POV — 一人称 (ego_view)</span>
+        <span class="badge" id="cam-robot-fps">— fps</span>
+      </div>
+      <div class="cam-body">
+        <img id="cam-robot" alt="" />
+        <!-- 機械的画像検知(YOLO/HOG)の枠。bridge の type="detection" を受けて
+             main.js が <img> の表示矩形に合わせて描く。 -->
+        <canvas id="cam-robot-box" class="det-overlay"></canvas>
+        <span class="no-signal" id="cam-robot-no">No signal</span>
+        <!-- 部長を検出できているか。値は VLM の推定なので真値ではない。 -->
+        <span class="vis-badge" id="cam-robot-vis"></span>
+        <!-- 機械的画像検知の状態(バックエンド・信頼度・中心からの角度) -->
+        <span class="det-badge" id="cam-robot-det">検知: 待機中</span>
+      </div>
+    </div>
+
+
+    <div class="panel panel-userview">
+      <div class="panel-header">
+        <span class="title">👁 部長視点（矢印キーで操作）</span>
+        <span class="badge" id="user-ctl-status">部長: 確認中</span>
+        <span class="badge" id="cam-user-fps">配信なし</span>
+      </div>
+      <div class="cam-body">
+        <img id="cam-user" alt="" style="display:none;" />
+        <div class="cam-unavailable" id="cam-user-unavailable">
+          <div class="cam-unavailable-title">この映像はまだ届いていません</div>
+          <div>
+            部長一人称 <b>guest_head_eye</b> は、2台目の公式 ego_camera.py を<br>
+            <code>--camera guest_head_eye --port 5566</code> で起動したときに流れます。<br>
+            run_all.bat では既定で有効（<code>MJLAB_USER_CAM=1</code> /
+            <code>ROBOT_USER_CAM=1</code>）。run_robot.bat（実機）では流れません。sim の起動から 10 秒ほど待ってください。
+          </div>
+          <div class="cam-unavailable-note">
+            ⚠ 開発・デバッグ専用。本番では部長視点は配信されません。
+          </div>
+        </div>
+      </div>
+
+      <!-- 部長操作。地点・所作・向き・再接続の
+           操作 UI は撤去した。矢印キー(↑↓前進後退 / ←→ 90°回転)は main.js の
+           document.keydown が拾い、bridge が sim 起動後に自動で attach するので
+           画面側に操作要素は不要。接続状態はヘッダのバッジ #user-ctl-status に出す。
+           この経路は対話プログラムには一切渡していない(本番では部長の位置も視界も
+           robot からは見えない)。 -->
+      <div class="user-ctl" id="user-ctl" style="display:none"></div>
+    </div>
+
+    <!-- Motion Panel（旧Robot Viewの位置） -->
+    <div class="panel panel-motion">
+      <div class="panel-header">
+        <span class="title">🦾 Motion</span>
+      </div>
+      <div id="motion-current">— 待機中</div>
+      <div id="motion-history"></div>
+      <!-- ロボット状態（案内中/到着/向き直り。同時多展開の把握用） -->
+      <div id="robot-state" class="robot-state">🧭 状態: 待機中</div>
+      <div id="sim-session" class="robot-state" title="sim の予選セッション (sim.log の [mjlab_sim] session: 行)">🕒 予選セッション: (sim からの通知待ち)</div>
+      <!-- 部長の**推定**位置・向き（map_state から算出、MAP呼称で表示）。
+           API では取れない値なので、必ず推定であることと鮮度を併記する。 -->
+      <div id="user-status" class="user-status absent">👤 部長: 推定なし（一人称カメラで未検出）</div>
+      <!-- 内省ライブコーチ(src/evaluation/live_coach.py)の審査カバレッジ。
+           予選12項目のうち、ログから判定できる行動系
+           5項目(Q2/Q8/Q9/Q11/Q12)は 済/未/指導中 で色分け、それ以外は
+           灰色=「ログ判定外(動画で確認)」。数秒おきに自動更新。
+           チップにカーソルを当てると評価項目の要旨が出る。 -->
+      <div id="insight-box">
+        <div class="insight-title">📋 審査カバレッジ — 内省(自動更新)</div>
+        <div id="insight-list"></div>
+        <div id="insight-advice" style="display:none;"></div>
+      </div>
+      <!-- セッションレポート(src/evaluation/session_report.py)。自動で session_logs/ に入る。
+           ボタンは手動で最新版をブラウザから取る用。 -->
+      <div id="report-box" style="margin-top:6px;font-size:12px;">
+        <span id="report-info" style="color:var(--muted);">📝 レポート: セッションごとに session_logs/ へ保存</span>
+        <button onclick="downloadLatestReport('md')" title="最新のセッションレポート(Markdown)"
+          style="margin-left:6px;padding:2px 8px;border-radius:6px;border:1px solid var(--muted);background:transparent;color:inherit;cursor:pointer;font-size:11px;">📥 MD</button>
+        <button onclick="downloadLatestReport('json')" title="最新のセッションレポート(JSON メタデータ)"
+          style="margin-left:2px;padding:2px 8px;border-radius:6px;border:1px solid var(--muted);background:transparent;color:inherit;cursor:pointer;font-size:11px;">📥 JSON</button>
+      </div>
+    </div>
+
+    <!-- Voice Transcript -->
+    <div class="panel panel-voice">
+      <div class="panel-header">
+        <span class="title">💬 Voice Dialogue</span>
+        <div style="margin-left:auto; display:flex; flex-direction:column; align-items:flex-end;">
+          <button id="audio-toggle-btn" onclick="toggleAudio()"
+            style="padding:4px 12px;border-radius:6px;border:none;cursor:pointer;font-size:12px;font-weight:600;background:var(--green);color:#000;">
+            🎤 接続
+          </button>
+          <div id="audio-error-msg" style="display:none; color:#ff6b6b; font-size:0.85rem; margin-top:4px;"></div>
+        </div>
+      </div>
+      <div id="transcript"></div>
+      <div id="interim-box"></div>
+    </div>
+
+    <!-- Map Panel（右下2列分。全幅では横に大きすぎたため縮小） -->
+    <div class="panel panel-map">
+      <div class="panel-header">
+        <span class="title">🗺 Map</span>
+        <span class="badge" id="map-distance-badge">— m</span>
+      </div>
+      <div class="map-body">
+        <!-- 新レイアウト: 床は world x∈[-0.5, 9.5] / y∈[-2.5, 3.0] = 10m × 5.5m。
+             1m = 100px なので本体は 1000 × 550。周囲に 45px の余白を取る。
+             ※ 旧レイアウトは縦長(4m×10m)だったため 90°回転して描いていたが、
+               新レイアウトは横長なので回転しない（軸の入れ替えを解消した）。 -->
+        <svg id="map-svg" viewBox="-45 -45 1090 640" preserveAspectRatio="xMidYMid meet"></svg>
+        <span class="no-signal" id="map-no" style="display:none;">姿勢データ未受信</span>
+      </div>
+    </div>
+
+  </div><!-- .row-main -->
+
+</main>
+
+<!-- "No signal" の非表示: 画像が読み込まれたら非表示 -->
+<script>
+  ["cam-robot"].forEach(id => {   /* 店長視点は No signal 表示を持たない */
+    const img = document.getElementById(id);
+    const no  = document.getElementById(id + "-no");
+    if (img && no) {
+      img.addEventListener("load", () => { no.style.display = "none"; });
+    }
+  });
+</script>
+
+<!-- ─── Test Overlay ──────────────────────────────────────────────────────── -->
+<div id="shutdown-overlay">
+  <div style="font-size:48px">⏻</div>
+  <div id="shutdown-msg">シャットダウン中...</div>
+  <div style="font-size:12px;color:var(--muted)">このタブは閉じても構いません</div>
+</div>
+<div id="mic-overlay">
+  <div style="font-size:48px">🎤</div>
+  <div>この画面を一度クリックしてください</div>
+  <div style="font-size:13px;color:var(--muted)">マイクとスピーカーを接続します。初回はブラウザのマイク許可を「許可」にしてください。<br>接続するまで部長の声はロボットに届きません。</div>
+</div>
+<div id="test-overlay">
+  <div class="test-card">
+    <h2>🔬 システム自動テスト実行中</h2>
+    <div id="test-steps-list"></div>
+    <div id="test-status-box">テスト開始を待っています...</div>
+  </div>
+</div>
+
+<!-- ─── Test Complete Banner ─────────────────────────────────────────────── -->
+
+<script src="/static/main.js"></script>
+</body>
+</html>

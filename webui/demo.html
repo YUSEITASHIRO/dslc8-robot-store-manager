@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>DSLC8 一次予選 — 店長ロボット 清水</title>
+<style>
+
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+:root {
+  --bg: #0d1117; --panel: #161b22; --border: #30363d; --text: #e6edf3; --muted: #8b949e;
+  --blue: #58a6ff; --green: #3fb950; --amber: #d29922; --red: #f85149; --purple: #bc8cff;
+}
+html, body { height: 100%; }
+body {
+  background: var(--bg); color: var(--text);
+  font-family: "Segoe UI", "Hiragino Sans", "Noto Sans JP", system-ui, sans-serif;
+  font-size: 14px; display: flex; flex-direction: column; overflow: hidden;
+}
+header {
+  display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 16px;
+  padding: 4px 12px; background: var(--panel); border-bottom: 1px solid var(--border);
+}
+
+.title { font-size: 13px; font-weight: 600; letter-spacing: .02em; }
+.title small { display: block; font-weight: 400; color: var(--muted); font-size: 11px; margin-top: 0; }
+.timer { text-align: center; display: flex; align-items: baseline; gap: 10px; justify-content: center; }
+.timer .clock { font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1; }
+.timer .clock.warn { color: var(--amber); }
+.timer .clock.over { color: var(--red); }
+.timer .stage { font-size: 12px; color: var(--muted); margin-top: 0; }
+.timer .stage.hold { color: var(--amber); }
+.timer .stage.persuade { color: var(--green); }
+.right { text-align: right; font-size: 12px; color: var(--muted); }
+.right .who { font-size: 14px; color: var(--text); }
+.right .who input {
+  width: 3em; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+  border-radius: 4px; padding: 2px 6px; font-size: 14px; text-align: center;
+}
+.right .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: var(--red); }
+.right .dot.online { background: var(--green); }
+.progress { height: 14px; background: var(--border); position: relative; }
+.progress .fill { height: 100%; width: 0; background: var(--amber); transition: width 1s linear; }
+.progress .fill.persuade { background: var(--green); }
+.progress .mark { position: absolute; top: 0; left: 40%; width: 2px; height: 14px; background: var(--text); }
+.progress .mark::after {
+  content: "2:00 主張維持ここまで"; position: absolute; top: 0; left: 5px; white-space: nowrap;
+  font-size: 10px; line-height: 14px; color: var(--text);
+}
+
+main { flex: 1; display: grid; grid-template-columns: 1fr 400px; gap: 6px; padding: 6px; min-height: 0; }
+.view {
+  position: relative; background: #000; border: 1px solid var(--border); border-radius: 8px;
+  overflow: hidden; display: flex; align-items: center; justify-content: center;
+}
+/* 映像枠には img と nosignal 以外を置かない(切り抜き用) */
+.stage-col { display: flex; flex-direction: column; gap: 4px; min-height: 0; min-width: 0; }
+.view { flex: 1; min-height: 0; }
+
+
+.view img { object-fit: fill; display: none; border: 2px solid #ff0000; box-sizing: border-box; }
+.under {
+  display: flex; align-items: center; gap: 12px; font-size: 12px; color: var(--muted);
+  background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 2px 8px;
+  white-space: nowrap; overflow: hidden; font-size: 11px;
+}
+.under .tag { color: var(--text); }
+.under .fps { margin-left: auto; font-size: 11px; }
+.under .robot-state { color: var(--text); display: none; overflow: hidden; text-overflow: ellipsis; }
+.under .sim-session { color: var(--text); }
+.view .nosignal { color: var(--muted); text-align: center; line-height: 1.8; padding: 24px; }
+.view .nosignal b { color: var(--text); }
+aside { display: flex; flex-direction: column; gap: 6px; min-height: 0; }
+/* 字幕欄の高さは demo.js layoutAside() が「下端 = 画面の縦の中央」になるよう入れる */
+#cap-panel { flex: 0 0 auto; display: flex; flex-direction: column; min-height: 0; }
+/* カンペ。経過時間でいまの区間だけを出す */
+.cue { flex: 1; min-height: 0; overflow-y: auto; font-size: 13px; line-height: 1.55; }
+.cue .seg { padding: 4px 6px; border-left: 3px solid transparent; border-radius: 4px; margin-bottom: 4px; }
+.cue .seg .now { color: var(--amber); font-weight: 600; font-size: 12px; margin-bottom: 2px; }
+.cue .seg.persuade .now { color: var(--green); }
+.cue .seg.cur { background: rgba(255,255,255,.06); border-left-color: var(--amber); }
+.cue .seg.cur.persuade { border-left-color: var(--green); }
+.cue .seg.past { opacity: .45; }
+.cue .seg.next { opacity: .7; }
+.cue .seg.next .now { color: var(--muted); }
+.cue ol, .cue ul { padding-left: 18px; margin: 2px 0; }
+.cue li { margin: 2px 0; }
+.cue .say { color: var(--text); font-weight: 600; }
+.panel { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
+.panel h3 { font-size: 12px; color: var(--muted); font-weight: 600; margin-bottom: 8px; letter-spacing: .04em; }
+#captions { flex: 1; overflow-y: auto; min-height: 0; display: flex; flex-direction: column; gap: 6px; }
+.bubble { padding: 6px 10px; border-radius: 8px; font-size: 13px; line-height: 1.5; max-width: 95%; }
+.bubble .lbl { display: block; font-size: 10px; color: var(--muted); margin-bottom: 2px; }
+.bubble.user { align-self: flex-end; background: #1f3a5f; }
+.bubble.assistant { align-self: flex-start; background: #1e3d2b; }
+.ctl { font-size: 11px; color: var(--muted); line-height: 1.5; padding: 3px 8px; }
+.ctl kbd {
+  display: inline-block; min-width: 1.6em; text-align: center; padding: 0 4px; border: 1px solid var(--border);
+  border-radius: 4px; background: var(--bg); color: var(--text); font-size: 11px;
+}
+.ctl .gestures { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.ctl .gestures button, .btn {
+  background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px;
+  padding: 4px 10px; font-size: 12px; cursor: pointer;
+}
+.ctl .gestures button:disabled { opacity: .4; cursor: default; }
+#uc-status { font-size: 11px; color: var(--muted); margin-left: 8px; }
+#uc-status.ok { color: var(--green); }
+.footer { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: flex-end; }
+.footer .btn { padding: 7px 10px; font-size: 13px; }
+.footer .btn:disabled { opacity: .45; cursor: default; }
+.btn.primary { background: var(--green); color: #000; border-color: var(--green); font-weight: 600; }
+.btn.danger { background: var(--red); color: #fff; border-color: var(--red); }
+#audio-err { color: var(--red); font-size: 12px; display: none; flex-basis: 100%; text-align: right; }
+/* 終了時の案内(映像枠には重ねない。字幕欄の下に出す) */
+#notice { display: none; border-color: var(--amber); font-size: 13px; line-height: 1.6; }
+#notice.show { display: block; }
+#notice b { color: var(--amber); }
+/* 終了画面: 終了処理中 → 終了しました → 画面を閉じる。収録は終了アナウンスの後に
+   止めるので、この overlay が映像に重なるのは収録が終わった後 */
+#end-screen { position: fixed; inset: 0; background: rgba(13,17,23,.96); display: none;
+  flex-direction: column; align-items: center; justify-content: center; gap: 12px; z-index: 20; text-align: center; padding: 24px; }
+#end-screen.show { display: flex; }
+#end-screen .big { font-size: 34px; font-weight: 700; }
+#end-screen .sub { color: var(--muted); font-size: 14px; line-height: 1.7; max-width: 640px; }
+#end-screen .spin { width: 28px; height: 28px; border: 3px solid var(--border); border-top-color: var(--green);
+  border-radius: 50%; animation: spin 1s linear infinite; }
+#end-screen.done .spin { display: none; }
+#end-screen.closed { background: #000; }
+#end-screen.closed .big, #end-screen.closed .spin { display: none; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+body.org header, body.org .progress, body.org .under, body.org aside > .panel:not(.footer),
+body.org #notice { display: none !important; }
+body.org main { display: flex; flex-direction: column; padding: 0; gap: 0; }
+body.org .stage-col { flex: 1; }
+body.org .view { border: 0; border-radius: 0; }
+body.org .view img { object-fit: contain; }
+body.org aside { flex: none; }
+body.org .footer { border: 0; border-radius: 0; }
+/* org: 異常時だけ出す小さな赤札 (bridge 切断 / 部長未接続 / マイク未接続)。正常なら何も出ない。 */
+#org-warn { position: absolute; top: 8px; left: 8px; z-index: 5; font-size: 13px; color: #fff;
+  background: rgba(200,40,40,.85); padding: 4px 10px; border-radius: 4px; display: none; }
+body.org #org-warn.show { display: block; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="title">第8回 対話システムライブコンペティション（DSLC8）一次予選
+    <small>店長ロボット 清水（Unitree G1）× 本社・湯川部長 — 収録用画面（部長役の一人称視点）</small>
+  </div>
+  <div class="timer">
+    <div class="clock" id="clock">5:00</div>
+    <div class="stage" id="stage">開始前</div>
+  </div>
+  <div class="right">
+    <div class="who">対話者 No. <input id="who" type="text" value="1" maxlength="2" title="3名それぞれ 1 本。動画の識別用"> / 3</div>
+    <div><span class="dot" id="status-dot"></span><span id="status-text">接続中…</span> <span id="version"></span></div>
+  </div>
+</header>
+<div class="progress"><div class="fill" id="fill"></div><div class="mark"></div></div>
+
+<main>
+  <div class="stage-col">
+    <div class="view">
+      <img id="cam-user" alt="">
+      <div id="org-warn"></div>
+      <div class="nosignal" id="cam-nosignal">
+        <b>部長一人称の映像を待っています</b><br>
+        sim の起動から 10 秒ほどかかります。届かない場合は起動した側が
+        <code>MJLAB_USER_CAM=1 / ROBOT_USER_CAM=1</code> で起動しているか確認してください。
+      </div>
+    </div>
+    <div class="under">
+      <span class="tag">👁 部長（対話者）の一人称視点</span>
+      <span class="sim-session" id="sim-session"></span>
+      <span class="robot-state" id="robot-state"></span>
+      <span class="fps" id="cam-fps"></span>
+    </div>
+  </div>
+  <aside>
+    <div class="panel" id="cap-panel">
+      <h3>💬 会話（字幕）</h3>
+      <div id="captions"></div>
+    </div>
+    <div class="panel ctl">
+      🕹 <kbd>↑</kbd><kbd>↓</kbd>/<kbd>W</kbd><kbd>S</kbd> 前後 <kbd>←</kbd><kbd>→</kbd>/<kbd>A</kbd><kbd>D</kbd> 転向10° <kbd>Q</kbd><kbd>E</kbd> 首 <kbd>Space</kbd> 反転 <kbd>1</kbd>〜<kbd>4</kbd> 所作 <kbd>BS</kbd> リセット<span id="uc-status">未接続</span>
+    </div>
+    <div class="panel cue" id="cue">
+      <h3>📜 部長役のカンペ（時刻は目安。段の話が終わるまで前の段を続けてよい）</h3>
+      <div id="cue-body"></div>
+    </div>
+    <div class="panel" id="notice"></div>
+    <div class="panel footer">
+      <span id="audio-err"></span>
+      <button class="btn primary" id="btn-start" title="マイクを接続し、運営のシステムリセットを送る。ロボットと部長が初期配置へ戻り、「システムをリセットしました。対話を開始してください。」の後に対話が始まる。対話中に押すと最初からやり直し">▶ 起動</button>
+      <button class="btn" id="btn-abort" title="マイクと音声を切り、時計を開始前に戻す。simhost のプロセスは止めない(もう一度「起動」でやり直せる)" disabled>⏹ 中断</button>
+      <button class="btn danger" id="btn-shutdown" title="対話中なら終了アナウンスを鳴らしてから、ランチャーの Ctrl+C と同じ終了処理: セッションレポートを書き、simhost の全プロセスを止め、この画面を閉じる">⏻ 終了</button>
+    </div>
+  </aside>
+</main>
+
+<div id="end-screen">
+  <div class="spin"></div>
+  <div class="big" id="end-big">終了処理中</div>
+  <div class="sub" id="end-sub"></div>
+</div>
+
+<script src="/static/demo.js"></script>
+</body>
+</html>

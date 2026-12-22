@@ -1,0 +1,5 @@
+@echo off
+set IP=%1
+if "%IP%"=="" set /p "IP=IPv4 of the run_robot PC (ipconfig on that PC): "
+if "%IP%"=="" (echo No IP given. Nothing was opened. & pause & exit /b 1)
+powershell -NoProfile -Command "if (-not (Test-NetConnection %IP% -Port 8765 -WarningAction SilentlyContinue).TcpTestSucceeded) { Write-Host 'NG: %IP%:8765 unreachable. Run ipconfig on the run_robot PC, then: %~nx0 [Wi-Fi IPv4]'; pause; exit 1 }; $js = (Invoke-WebRequest http://%IP%:8765/static/main.js -UseBasicParsing -TimeoutSec 5).Content; if ($js -notmatch 'LISTEN_ONLY') { Write-Host 'NG: the run_robot PC serves a main.js without listen-only mode. Opening it would send this PC''s mic. Put the run_robot PC on the latest commit first.'; pause; exit 1 }; if ($js -notmatch 'listen_audio') { Write-Host 'WARN: the run_robot PC is listen-only but does not send the robot voice yet (no mic is sent; the page opens silent). Put the run_robot PC on the latest commit and restart run_robot.bat.'; pause }; Start-Process 'http://%IP%:8765/?listen=1'"

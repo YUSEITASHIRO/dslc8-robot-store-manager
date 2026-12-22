@@ -1,0 +1,1526 @@
+#!/usr/bin/env python3
+"""旧 `g1_realtime_dialogue.py` は自前の `WalkerController` / `GridNavigator` /
+`RobotPoseSubscriber` / `MotionPlayer` を抱えており、公式の互換層
+(`src/move/g1_move_test.py`)を通らない。そこでここでは **対話側が実際に
+呼んでいるメソッド・属性だけ**を同じ名前で提供し、中身を `Robot` へ転送する。
+
+    import sys, os
+    sys.path.insert(0, os.path.join(REPO_ROOT, "src"))
+    from robot_adapter import mjlab_adapter as adapter
+
+    walker    = adapter.MjlabWalker()
+    walker.start_planner()                 # ここで Robot.attach() が 1 回だけ走る
+    navigator = adapter.MjlabNavigator(walker)
+    pose_sub  = adapter.MjlabPosePoller(navigator)
+    player    = adapter.MjlabMotionPlayer()
+
+## 環境変数
+
+* ``MJLAB_REPO`` … 公式配布物(baseline)の置き場。既定は本リポジトリの隣の
+  ``_backup/mobile-robot-dialogue-system-20261104``。``<MJLAB_REPO>/src`` を ``sys.path`` に足し、
+  ``from mjlab_ctrl.api import Robot`` する(MIGRATION.md §3.1 の推奨形)。
+* ``MJLAB_HOST`` … sim が動いている PC の IP。``Robot.attach()` へそのまま渡る。
+* 部長の位置は **一人称カメラ + VLM の推定のみ**。`UserModel.pose()` は競技では
+  使えないので、この層からは扱わない。真値が要る検証は WebUI 側で。
+
+## 座標系(重要)
+
+旧格子 ``(xi, yi)``  xi = 左右(-1..1) / yi = 奥行き(0..6)
+新 world ``(x, y)``  x  = 店の長手(0..7) / y = 左右(-2..2) [m]
+
+    旧 (xi, yi)  →  新 (x, y) = (yi, xi)      … 軸の入れ替え
+
+対話側の `_NAMED_LOCATIONS` は移行時に **新 world のメートル値**へ書き換え済み
+なので、日常の呼び出しでこの写像は通らない。`cell_to_world()` は旧座標が
+残っているコード(テスト等)のための保険として残す。
+
+## 完全互換ではない点
+
+* `send_planner()` / `send_command()` / `send_pose()` は SONIC 固有のため
+  `NotImplementedError`。
+* 部長の位置(`user_x` 等)は公式 API では取得できない(`UserModel.pose()` は
+  競技では RuntimeError)。取れない間は `None` のままで、対話側は既存の
+  None チェックで縮退動作する。
+* ElasticBand は新スタックに無いので、待機ゲート系は常に「解除済み」を返す。
+"""
+from __future__ import annotations
+
+import json
+import functools
+import math
+
+from . import venue
+import os
+import sys
+import threading
+import time
+from typing import Optional
+
+# ── 公式配布物(baseline)の場所 ────────────────────────────────
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_REPO_ROOT = os.path.abspath(os.path.join(_HERE, "..", ".."))
+_BACKUP_DIR = os.path.join(os.path.dirname(_REPO_ROOT), "_backup")
+_ORG_PACKAGES = ("mobile-robot-dialogue-system-20261104",)
+_DEFAULT_MJLAB_REPO = os.path.abspath(next(
+    (os.path.join(_BACKUP_DIR, n) for n in _ORG_PACKAGES if os.path.isdir(os.path.join(_BACKUP_DIR, n, "src", "mjlab_ctrl"))),
+    os.path.join(_BACKUP_DIR, _ORG_PACKAGES[0])))
+MJLAB_REPO = os.path.abspath(os.environ.get("MJLAB_REPO") or _DEFAULT_MJLAB_REPO)
+MJLAB_HOST = os.environ.get("MJLAB_HOST") or None
+
+# ── 旧コードが参照する定数(名前を変えない) ─────────────────────
+METERS_PER_STEP = 0.35   # walk_forward(n) の 1 歩。旧値のまま(距離が変わらないように)
+GRID_STEP_M     = 1.00   # 新 world も 1m 格子(床の青い円)
+TURN_STEP_DEG   = 15.0   # 旧 _turn の 1 ステップ
+
+_X_MAX = int(os.environ.get("ROBOT_VENUE_X_MAX") or 7)
+
+ROBOT_REAL_LIKE_SIM = (os.environ.get("ROBOT_REAL_LIKE_SIM") or "").strip().lower() in ("1", "true", "yes", "on")
+
+ROBOT_BRIDGE_VEL = (os.environ.get("ROBOT_BRIDGE_VEL", "0") or "").strip().lower() in ("1", "true", "yes", "on")
+_BRIDGE_VEL_SEEN: Optional[bool] = None
+
+
+def _bridge_vel(r) -> bool:
+    """実機ブリッジ経路かつ相手が 3D sim の bridge なら True。結果は最初の判定を保持する。
+    判定: 速度 0 の `vel` を 1 回送る。real_bridge は {"ok": true, "ignored": "実機では goto / stop を使います"}
+    (real_bridge.py 934–935 行)、sim_bridge は内部 sim の応答をそのまま返す(sim_bridge.py 673–677 行)。
+    テレメトリの "sim" dict は bridge 経由では付かないので使えない。
+    """
+    global _BRIDGE_VEL_SEEN
+    if not ROBOT_BRIDGE_VEL or not getattr(r, "_real", False):
+        return False
+    if _BRIDGE_VEL_SEEN is None:
+        try:
+            rep = r.mv.js.send({"cmd": "vel", "vx": 0.0, "vy": 0.0, "wz": 0.0, "ttl": 0.05})
+        except Exception as e:  # noqa: BLE001
+            _log(f"実機ブリッジ経路: vel 判定に失敗({e}) → bridge の goto で動きます(次回また判定)")
+            return False
+        if not rep:
+            return False                      # 応答なし: まだ判定できない(次回また見る)
+        _BRIDGE_VEL_SEEN = bool(rep.get("ok")) and "ignored" not in rep and not rep.get("noop")
+        _log("実機ブリッジ経路: " + (f"3D sim の bridge(vel 応答 {rep}) → 速度指令の閉ループ(run_all と同じ)で動きます"
+                               if _BRIDGE_VEL_SEEN else f"vel は捨てられる({rep}) → bridge の goto で動きます"))
+    return bool(_BRIDGE_VEL_SEEN)
+X_RANGE = (0, _X_MAX)
+Y_RANGE = (-2, 2)
+#: 進入不可の点(新 world)。玄関(genkan)の上と丸テーブルの中心。
+KEEPOUT_POINTS = {(0, -1), (1, -1), (0, -2), (1, -2), (5, 0)}
+KEEPOUT_R = 1.0
+
+_LOG_PREFIX = "[adapter]"
+
+
+def _log(msg: str) -> None:
+    print(f"{_LOG_PREFIX} {msg}", flush=True)
+
+
+# ── Robot シングルトン ────────────────────────────────────────
+# 【重要】Robot.attach() は 1 プロセス 1 回だけ。毎回 FSM を FixStand→Velocity で
+# 通すため、歩行中に 2 回目を呼ぶと動いている物理に FixStand が挟まって転倒する
+# (MIGRATION.md §3.1)。再接続が要るときだけ attach(startup=False) を使う。
+_ROBOT = None
+_ROBOT_LOCK = threading.Lock()
+MOVE_LOCK = threading.RLock()
+
+
+def _holds_move_lock(fn):
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        with MOVE_LOCK:
+            return fn(*a, **kw)
+    return wrapper
+
+
+def _ensure_path() -> None:
+    src = os.path.join(MJLAB_REPO, "src")
+    if not os.path.isdir(src):
+        raise RuntimeError(
+            f"公式配布物が見つかりません: {src}\n"
+            f"  MJLAB_REPO に baseline のルートを指定してください "
+            f"(既定: {_DEFAULT_MJLAB_REPO})")
+    if src not in sys.path:
+        # api.py は 2 つある(mjlab_ctrl / user_avatar)。MIGRATION.md の推奨どおり
+        # src を入れてパッケージ名つきで import し、名前の取り違えを防ぐ。
+        sys.path.insert(0, src)
+    _fit_client_send()
+
+
+def _fit_client_send() -> None:
+    import json as _json
+    import socket as _socket
+    from mjlab_ctrl import mjlab_move  # noqa: PLC0415
+    jl = mjlab_move.jl
+    cls = jl.MjlabJoystick
+    if getattr(cls, "_fitted", False):
+        return
+    plain = cls.send
+    lock = threading.Lock()
+    audio = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+    audio.settimeout(0.5)      # 運営の send の既定と同じ
+
+    def send(self, msg: dict, expect_reply: bool = True):
+        if msg.get("cmd") == "say":
+            audio.sendto(_json.dumps(msg).encode(), self.target)
+            try:
+                audio.recvfrom(4096)
+            except OSError:
+                pass
+            return None
+        with lock:
+            timeout = self.sock.gettimeout()
+            self.sock.setblocking(False)
+            try:
+                while True:
+                    self.sock.recvfrom(4096)
+            except OSError:
+                pass
+            self.sock.settimeout(timeout)
+            return plain(self, msg, expect_reply)
+
+    cls.send = send
+    cls._fitted = True
+
+
+def attach(startup: bool = False, host: Optional[str] = None):
+    """公式スタックへ接続してシングルトンを差し替える(再接続用)。
+
+    startup=False は「起立手順(FixStand→Velocity)を踏まない再接続」。
+    通常の起動では `robot()` を使い、startup=True の attach は 1 回で済ませる。
+    """
+    global _ROBOT
+    _ensure_path()
+    from mjlab_ctrl.api import Robot  # noqa: PLC0415
+    with _ROBOT_LOCK:
+        _ROBOT = Robot.attach(host=host or MJLAB_HOST, startup=startup)
+        _log(f"Robot.attach(startup={startup}) 完了 "
+             f"host={host or MJLAB_HOST or '127.0.0.1'}")
+    return _ROBOT
+
+
+def robot():
+    """初回だけ起立つきで接続する(以後は同じインスタンスを返す)。"""
+    global _ROBOT
+    if _ROBOT is None:
+        with _ROBOT_LOCK:
+            if _ROBOT is None:
+                _ensure_path()
+                from mjlab_ctrl.api import Robot  # noqa: PLC0415
+                _log(f"公式スタックへ接続します (MJLAB_REPO={MJLAB_REPO})")
+                _ROBOT = Robot.attach(host=MJLAB_HOST, startup=True)
+                _log("接続完了 — 移動は Robot.goto / 身振りは Robot.play_motion へ転送します")
+    return _ROBOT
+
+
+def qual_session() -> Optional[dict]:
+    """予選セッションの状態。sim のテレメトリ "session" を
+    **待たずに**返す(`mv.peek()`; `Robot.session()` は `mv.state()` で最長 2 秒塞ぐので
+    1 秒周期の監視には使わない)。旧 sim / 未接続では None。
+      {'state': 'idle'|'resetting'|'active'|'closing', 'reset_seq': n, 'reset_t': epoch,
+       'remaining_s': float, 'duration_s': 300}
+    """
+    r = _ROBOT
+    if r is None:
+        return None
+    try:
+        st = r.mv.peek() or {}
+    except Exception:  # noqa: BLE001
+        return None
+    s = st.get("session")
+    return s if isinstance(s, dict) else None
+
+
+def _unsupported(name: str):
+    raise NotImplementedError(
+        f"{name}() は SONIC(gear-sonic) 固有の低レベル API です。新スタックには\n"
+        f"  対応する経路がありません。src/robot_adapter/mjlab_adapter.py の\n"
+        f"  MjlabWalker / MjlabNavigator / MjlabMotionPlayer 経由で\n"
+        f"  goto / walk_* / turn_* / stop / play_once を使ってください。")
+
+
+# ── 座標ユーティリティ ────────────────────────────────────────
+
+def is_legal(x: float, y: float) -> bool:
+    """(x, y) [m] が新間取りで歩ける場所か(範囲内かつ進入不可点でない)。
+
+    旧 `_is_safe()` の置き換え。壁は新間取りには物理的に存在せず、床の黄色い
+    ラインが境界なので、範囲判定と進入不可点(玄関/丸テーブル)だけを見る。"""
+    if not (X_RANGE[0] - 0.5 <= x <= X_RANGE[1] + 0.5):
+        return False
+    if not (Y_RANGE[0] - 0.5 <= y <= Y_RANGE[1] + 0.5):
+        return False
+    for kx, ky in KEEPOUT_POINTS:
+        if math.hypot(x - kx, y - ky) < KEEPOUT_R:
+            return False
+    return True
+
+
+def build_grid() -> dict:
+    """新 world の歩ける格子 {(x, y): (x, y)}。x∈0..7 / y∈-2..2 から進入不可点を除く。
+
+    旧 `build_grid()` と同じ形(添字→world 座標の辞書)なので、`_nearest_grid()`
+    などの既存ヘルパはそのまま動く。新 world では添字がそのままメートル。"""
+    grid: dict = {}
+    for x in range(X_RANGE[0], X_RANGE[1] + 1):
+        for y in range(Y_RANGE[0], Y_RANGE[1] + 1):
+            if (x, y) in KEEPOUT_POINTS:
+                continue
+            grid[(x, y)] = (float(x), float(y))
+    return grid
+
+
+_GRID = build_grid()
+
+
+def snap_to_legal(x: float, y: float) -> tuple:
+    """進入不可・範囲外なら最寄りの合法点へ寄せる。寄せたときは必ずログに出す。"""
+    if is_legal(x, y):
+        return float(x), float(y)
+    best, best_d = None, math.inf
+    for gx, gy in _GRID.values():
+        d = math.hypot(gx - x, gy - y)
+        if d < best_d:
+            best_d, best = d, (gx, gy)
+    if best is None:          # 起こり得ないが、黙って落とさない
+        return float(x), float(y)
+    _log(f"({x:+.2f},{y:+.2f}) は立入禁止域/範囲外です "
+         f"→ 最寄りの ({best[0]:+.0f},{best[1]:+.0f}) へ寄せます")
+    return best
+
+
+USER_AVOID_DEG = float(os.environ.get("ROBOT_USER_AVOID_DEG") or 45)
+USER_PATH_CLEAR_M = float(os.environ.get("ROBOT_USER_PATH_CLEAR_M") or 1.0)
+#: 歩き出しの判断に使う部長の推定の鮮度[s]、歩行中の引き直しに使う鮮度[s]。
+USER_AVOID_FRESH_S = float(os.environ.get("ROBOT_USER_AVOID_FRESH_S") or 10)
+USER_REPLAN_FRESH_S = float(os.environ.get("ROBOT_USER_REPLAN_FRESH_S") or 3)
+#: 1 回の移動での引き直しの上限と、引き直しの最短間隔[s]。0 で歩行中の引き直しをしない。
+USER_REPLAN_MAX = int(os.environ.get("ROBOT_USER_REPLAN_MAX") or 4)
+USER_REPLAN_GAP_S = float(os.environ.get("ROBOT_USER_REPLAN_GAP_S") or 1.5)
+PLAN_MAX_CELLS = int(os.environ.get("ROBOT_PLAN_MAX_CELLS") or 3)
+PLAN_MPS = float(os.environ.get("ROBOT_PLAN_MPS") or 0.25)         # 歩く速さ [m/s]
+PLAN_TURN_DPS = float(os.environ.get("ROBOT_PLAN_TURN_DPS") or 15)  # 向きを変える速さ [度/s]
+PLAN_LEG_S = float(os.environ.get("ROBOT_PLAN_LEG_S") or 2)         # 区間の継ぎ目の静止 [s]
+#: 目的地からこの距離 [m] 以内に入ったら移動完了。
+ARRIVE_R = float(os.environ.get("ROBOT_ARRIVE_R") or 1.0)
+DRIFT_REPLAN_M = float(os.environ.get("ROBOT_DRIFT_REPLAN_M") or 0.5)
+# ponytail: 1 回の移動での引き直しの上限。引き直しにも旋回が要り、その旋回でまたずれるので、繰り返しを止める。
+DRIFT_REPLAN_MAX = int(os.environ.get("ROBOT_DRIFT_REPLAN_MAX") or 3)
+
+
+def _dist_m(ax: float, ay: float, bx: float, by: float) -> float:
+    """ラベル座標の 2 点の実寸の距離 [m](1 マスの実寸は configs/venue.env)。"""
+    return math.hypot((bx - ax) * venue.M_X, (by - ay) * venue.M_Y)
+
+
+def _off_path_m(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+    """点 p から線分 a→b までの実寸の距離 [m]。"""
+    return _pt_seg_dist(px * venue.M_X, py * venue.M_Y, ax * venue.M_X, ay * venue.M_Y,
+                        bx * venue.M_X, by * venue.M_Y)
+
+
+def _fresh_user(user_fn, max_age: float) -> Optional[tuple]:
+    """user_fn() の (x, y, age) から、max_age 秒以内の推定だけを (x, y) で返す。"""
+    if user_fn is None:
+        return None
+    try:
+        u = user_fn()
+    except Exception:  # noqa: BLE001
+        return None
+    if not u or u[0] is None or u[1] is None or (u[2] is not None and u[2] > max_age):
+        return None
+    return float(u[0]), float(u[1])
+
+
+def _user_cells(user_xy: Optional[tuple], blocked: Optional[set]) -> Optional[set]:
+    """blocked に、部長の推定位置から USER_PATH_CLEAR_M 未満の格子点を足す。"""
+    cells = set(blocked or ())
+    if user_xy is not None:
+        cells |= {c for c in _GRID if math.hypot(c[0] - user_xy[0], c[1] - user_xy[1]) < USER_PATH_CLEAR_M}
+    return cells or None
+
+
+def _path_near(pos: tuple, legs: list, user_xy: tuple, r: float, skip_goal_m: float = 0.0,
+               skip_start_m: float = 0.3) -> bool:
+    pts = [tuple(pos)] + [tuple(p) for p in legs]
+    gx, gy = pts[-1]
+    walked = 0.0
+    for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+        seg = math.hypot(bx - ax, by - ay)
+        n = max(1, int(seg / 0.1))
+        for k in range(n + 1):
+            px, py = ax + (bx - ax) * k / n, ay + (by - ay) * k / n
+            if walked + seg * k / n < skip_start_m or math.hypot(px - gx, py - gy) < skip_goal_m:
+                continue
+            if math.hypot(px - user_xy[0], py - user_xy[1]) < r:
+                return True
+        walked += seg
+    return False
+
+
+def _pt_seg_dist(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+    dx, dy = bx - ax, by - ay
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / ((dx * dx + dy * dy) or 1.0)))
+    return math.hypot(px - ax - t * dx, py - ay - t * dy)
+
+
+@functools.lru_cache(maxsize=None)
+def _edge_legal(ax: float, ay: float, bx: float, by: float) -> bool:
+    """線分が立入禁止(is_legal)に触れないか。始点が禁止域の縁にいても動けるよう始点の 0.3 m は見ない。"""
+    d = math.hypot(bx - ax, by - ay)
+    n = max(1, int(d / 0.1))
+    return all(is_legal(ax + (bx - ax) * k / n, ay + (by - ay) * k / n)
+               for k in range(n + 1) if d * k / n >= 0.3)
+
+
+def plan_path(sx: float, sy: float, gx: float, gy: float,
+              blocked: Optional[set] = None, yaw_deg: Optional[float] = None,
+              arrive_r: float = 0.0, user_xy: Optional[tuple] = None) -> list:
+    """Waypoint 格子上で、到着までの時間が最短の経路を求める(ダイクストラ)。経路導出は LLM を通さない。
+
+    - コスト: 距離/PLAN_MPS + 転向角/PLAN_TURN_DPS + 曲がる点ごとの PLAN_LEG_S(実機は区間の継ぎ目で静止を
+      待つ)。状態は(格子点, 入ってきた向き)。`yaw_deg` があれば最初の転向も数える。
+    - 線分の条件: is_legal(丸テーブル・玄関から KEEPOUT_R)を外れない。blocked の格子点と user_xy から
+      USER_PATH_CLEAR_M 以上離れる。始点と到着点の近く(USER_PATH_CLEAR_M 以内)では見ない。
+    - `arrive_r` > 0: (gx, gy) から arrive_r 以内の格子点のどれかに着けばよい。
+    - 戻り値: [始点, 格子点, ...]。同じ向きの中間点は結合済み。始点が既に到着範囲なら [始点]。到達不能なら []。
+    """
+    import heapq  # noqa: PLC0415
+    goal0 = min(_GRID, key=lambda c: (c[0] - gx) ** 2 + (c[1] - gy) ** 2)
+    block = {tuple(b) for b in (blocked or ())}
+    goals = {c for c in _GRID if math.hypot(c[0] - gx, c[1] - gy) <= max(arrive_r, 1e-9)} - block
+    goals = goals or {goal0}
+    nodes = (set(_GRID) - block) | goals
+    if arrive_r > 0 and math.hypot(sx - gx, sy - gy) <= arrive_r:
+        return [(sx, sy)]
+    obstacles = [(float(a), float(b)) for a, b in block]
+    if user_xy is not None:
+        obstacles.append((float(user_xy[0]), float(user_xy[1])))
+    # 始点・到着点のすぐそばの障害は、そこを出入りする線分を塞がない(出発点は塞げず、目的地が部長の隣なら目的地が優先)
+    obs_far = [o for o in obstacles if math.hypot(o[0] - sx, o[1] - sy) >= USER_PATH_CLEAR_M]
+
+    def free(a, b) -> bool:
+        if not _edge_legal(float(a[0]), float(a[1]), float(b[0]), float(b[1])):
+            return False
+        for o in (obs_far if a == start else obstacles):
+            if b in goals and math.hypot(o[0] - b[0], o[1] - b[1]) < USER_PATH_CLEAR_M:
+                continue
+            if _pt_seg_dist(o[0], o[1], float(a[0]), float(a[1]), float(b[0]), float(b[1])) < USER_PATH_CLEAR_M:
+                return False
+        return True
+
+    start = (float(sx), float(sy))
+    if math.hypot(sx - round(sx), sy - round(sy)) < 0.05 and (round(sx), round(sy)) in _GRID:
+        start = (round(sx), round(sy))
+    if start in goals:
+        return [start]
+    heading0 = math.radians(yaw_deg) if yaw_deg is not None else None
+    tick = 0
+    open_q = [(0.0, tick, start, heading0)]
+    best = {(start, heading0): 0.0}
+    came: dict = {}
+    end = None
+    while open_q:
+        cost, _, cur, hd = heapq.heappop(open_q)
+        if cost > best.get((cur, hd), math.inf):
+            continue
+        if cur in goals:
+            end = (cur, hd)
+            break
+        cx0, cy0 = round(cur[0]), round(cur[1])
+        for n in nodes:
+            if n == cur or abs(n[0] - cx0) > PLAN_MAX_CELLS or abs(n[1] - cy0) > PLAN_MAX_CELLS or not free(cur, n):
+                continue
+            d = _dist_m(cur[0], cur[1], n[0], n[1])
+            h2 = venue.heading(n[1] - cur[1], n[0] - cur[0])
+            turn = 0.0 if hd is None else abs(math.remainder(h2 - hd, 2 * math.pi))
+            w = d / PLAN_MPS + math.degrees(turn) / PLAN_TURN_DPS
+            if turn > 0.02 and cur != start:   # 中間の継ぎ目だけ数える
+                w += PLAN_LEG_S
+            ng = cost + w
+            if ng < best.get((n, h2), math.inf):
+                best[(n, h2)] = ng
+                came[(n, h2)] = (cur, hd)
+                tick += 1
+                heapq.heappush(open_q, (ng, tick, n, h2))
+    if end is None:
+        return []  # 到達不能
+    path = [end]
+    while path[-1] in came:
+        path.append(came[path[-1]])
+    pts = [p[0] for p in reversed(path)]
+    # 同じ向きの中間点を結合
+    merged = [pts[0]]
+    for i in range(1, len(pts) - 1):
+        a0 = math.atan2(pts[i][1] - pts[i - 1][1], pts[i][0] - pts[i - 1][0])
+        a1 = math.atan2(pts[i + 1][1] - pts[i][1], pts[i + 1][0] - pts[i][0])
+        if abs(math.remainder(a1 - a0, 2 * math.pi)) > 1e-6:
+            merged.append(pts[i])
+    merged.append(pts[-1])
+    return merged
+
+
+def cell_to_world(xi, yi) -> tuple:
+    """旧格子 (xi=左右, yi=奥行き) → 新 world (x, y) = (yi, xi)。塞がっていれば寄せる。"""
+    return snap_to_legal(float(yi), float(xi))
+
+
+def world_to_cell(x: float, y: float) -> tuple:
+    """新 world → 旧格子 (xi, yi)(四捨五入)。旧形式で位置を報告する箇所のため。"""
+    return int(round(y)), int(round(x))
+
+
+# ── goto の戻り値 ────────────────────────────────────────────
+
+class GotoResult(dict):
+    """`Robot.goto()` の dict をそのまま持ちつつ、**真偽値は `ok` に従う**。
+
+    新 API の戻り値は dict で、空でない dict は常に真になるため、旧来の
+    `if nav.goto(...)` / `bool(result)` をそのまま移すと失敗を成功と誤判定する
+    (MIGRATION.md §3.1)。呼び出し側を書き換えずに済ませるため、`__bool__` を
+    `ok` に束ねる。精度が要るときは `res["pos_err_max"]` を読むこと
+    (`ok` は pos_err<=0.62m でも真になるので精度の指標ではない)。"""
+
+    def __bool__(self) -> bool:
+        return bool(self.get("ok"))
+
+    @property
+    def pos_err_max(self):
+        """到達誤差の最大値 [m](区間ごとの値は self["legs"][i])。未取得なら None。"""
+        return self.get("pos_err_max")
+
+    def __repr__(self) -> str:  # ログの読みやすさのためだけ
+        err = self.get("pos_err_max")
+        err_s = "―" if err is None else f"{err:.2f}m"
+        return f"<GotoResult ok={bool(self.get('ok'))} pos_err_max={err_s}>"
+
+
+# ── 歩行コントローラ(旧 WalkerController 互換) ─────────────────
+
+def _settle(r, still_s: float = 1.5, timeout: float = 20.0) -> None:
+    """実機ブリッジ経路: 位置と向きが still_s の間動かなくなるまで待つ(最大 timeout)。
+    運営 bridge は前の goto スレッドが生きている間に次の goto を受けると両方を取り消す
+ので、次の goto / facing を送る前に必ず呼ぶ。
+    timeout は bridge 側の到着後転向(最大 180°、運営 PC 実測 15°/s ≈ 12 s)+hold を覆う 20 s。
+    8 s では転向中に打ち切って送り、両方取り消しを起こした。
+    """
+    t0 = time.time()
+    p = r.position(); px, py, pyaw = p["x"], p["y"], p["yaw_deg"]; still_since = t0
+    while time.time() - t0 < timeout:
+        time.sleep(0.25)
+        p = r.position(); x, y, yaw = p["x"], p["y"], p["yaw_deg"]
+        # 向きは 0.5°/0.25s(2°/s)まで動きと見なす。bridge の turn は終端で減速するので、
+        # 2° だと転向の最後の数度を「静止」と誤認して送り、両方取り消しになった(モック再現)。
+        if math.hypot(x - px, y - py) > 0.02 or abs((yaw - pyaw + 180.0) % 360.0 - 180.0) > 0.5:
+            still_since = time.time()
+        px, py, pyaw = x, y, yaw
+        if time.time() - still_since >= still_s:
+            return
+
+
+class MjlabWalker:
+    """旧 `WalkerController` が対話側へ見せていた呼び出し面だけを再現する。
+
+    旧実装が持っていた ZMQ ソケット・planner メッセージ・ElasticBand 待ちは
+    新スタックには存在しないので、対応するメソッドは no-op か例外になる。"""
+
+    def __init__(self, sock=None, sock_lock=None):
+        self._turn_abort = False            # 歩行が決まり、実行中の向き直りをやめる (abort_turn)
+        self._move_end_t = 0.0              # 直前の goto / 転向が終わった時刻 (_goto_real_leg の静止待ち)
+        # sock / sock_lock は旧シグネチャ互換のため受け取るだけ(使わない)
+        self._sock = sock
+        self._sock_lock = sock_lock
+        self._facing_angle = 0.0       # rad。対話側が読み書きする(実測 yaw を入れる)
+        self._planner_mode = False     # アイドル正対ループの発火条件に使われる
+        self._movement_ok_ts = 0.0     # ElasticBand は無いので常に 0(=ゲート無し)
+        self._lock = threading.Lock()
+        self._action_stop = threading.Event()
+        self._action_thread: Optional[threading.Thread] = None
+        self._move_active = threading.Event()   # blocking な移動が走っているか
+        self._stopper: Optional[threading.Thread] = None
+        self._stop_seq = 0      # stop() のたび +1。goto の経路の引き直しは部長の制止の後にはしない
+
+    # ── 起動 ──────────────────────────────────────────────
+    def start_planner(self):
+        """旧: planner モード開始。新: ここで初めて Robot.attach() する。"""
+        r = robot()
+        self._planner_mode = True
+        try:
+            p = r.position()
+            self._facing_angle = math.radians(p["yaw_deg"])
+        except Exception as e:  # noqa: BLE001  テレメトリ未受信でも起動は続ける
+            _log(f"起動時の姿勢取得に失敗しました: {e}")
+        return True
+
+    # ── SONIC 固有(使えない) ─────────────────────────────
+    def send_planner(self, *a, **kw):
+        _unsupported("send_planner")
+
+    def send_command(self, *a, **kw):
+        _unsupported("send_command")
+
+    def _send_msg(self, *a, **kw):
+        _unsupported("_send_msg")
+
+    # ── ElasticBand 関連(新スタックには無い) ───────────────
+    def _wait_band_release(self) -> bool:
+        return True
+
+    def rearm_movement_gate(self, grace_s: float = 0.0, reason: str = ""):
+        # バンドが無いので待機はしない。走っている動作を止めるだけにする。
+        self._cancel_action(wait=False)
+
+    # ── streaming / planner の切り替え(新スタックでは不要) ──
+    def switch_to_streaming(self):
+        # 旧: 身振り再生のため WBC を pose ストリーミングへ切り替えていた。
+        # 新: gesture_player が上半身だけを動かし脚は平衡ポリシーが持つので不要。
+        return True
+
+    def switch_to_planner(self):
+        self._planner_mode = True
+        return True
+
+    # ── 動作スレッド(KeyboardController が使う) ─────────────
+#@org 4 308-318 +0
+
+    # ── 実際に動くもの ────────────────────────────────────
+    def _sync_facing(self):
+        try:
+            self._facing_angle = math.radians(robot().position()["yaw_deg"])
+        except Exception:  # noqa: BLE001
+            pass
+
+    @_holds_move_lock
+    def _walk(self, dist_m: float, label: str) -> bool:
+        r = robot()
+        if getattr(r, "_real", False) and not _bridge_vel(r):
+            print(f"[Walker] {label} {dist_m:+.2f}m は送りません(橋が速度指令を捨てるため。移動は goto を使う)", flush=True)
+            return False
+        self._move_active.set()
+        try:
+            res = r.mv.forward(dist_m)
+        finally:
+            self._move_active.clear()
+        ok = bool((res or {}).get("ok"))
+        self._sync_facing()
+        print(f"[Walker] {label} {dist_m:+.2f}m → 到達={ok}")
+        return ok
+
+    def walk_forward(self, steps: int = 1) -> bool:
+        return self._walk(max(1, int(steps)) * METERS_PER_STEP, "前進")
+
+    def walk_backward(self, steps: int = 1) -> bool:
+        return self._walk(-max(1, int(steps)) * METERS_PER_STEP, "後退")
+
+    @staticmethod
+    def _wait_yaw(r, target_deg: float, tol_deg: float = 15.0, timeout: float = 12.0, abort=None) -> bool:
+        t0 = time.time()
+        while time.time() - t0 < timeout and not (abort and abort()):
+            err = (r.position()["yaw_deg"] - target_deg + 180.0) % 360.0 - 180.0
+            if abs(err) <= tol_deg:
+                time.sleep(0.5)   # 回り切った直後の揺れが収まるまで
+                return True
+            time.sleep(0.2)
+        return False
+
+    def abort_turn(self) -> None:
+        """歩行が決まったので、実行中の向き直りだけをやめる。stop() は移動が終わるまで停止を送り続けて次の
+        goto まで止めるので使わない。ここは 1 回だけ送り、次の goto の前に _settle が静止を待つ。"""
+        self._turn_abort = True
+        if self._move_active.is_set():
+            robot().stop_move()
+
+    @_holds_move_lock
+    def turn_real(self, r, target_deg: float, step_deg: Optional[float] = None) -> dict:
+        p = r.position()
+        x, y = round(p["x"]), round(p["y"])
+        delta = (float(target_deg) - p["yaw_deg"] + 180.0) % 360.0 - 180.0
+        step_deg = float(step_deg or os.environ.get("ROBOT_TURN_STEP_DEG") or 45)
+        n = max(1, int(math.ceil(abs(delta) / step_deg)))
+        res: dict = {"ok": True}
+        seq = lambda: getattr(self, "_stop_seq", 0)      # noqa: E731
+        stop_seq = seq()
+        for i in range(1, n + 1):
+            step = p["yaw_deg"] + delta * i / n
+            reached = False
+            for attempt in (1, 2):      # 橋が処理中なら捨てられるので、静止を待ってから送り、届かなければ 1 回再送
+                if self._turn_abort:
+                    return {**res, "ok": False, "reason": "aborted"}
+                if seq() != stop_seq:
+                    return {**res, "ok": False, "reason": "stopped"}
+                _settle(r, still_s=1.5 if i == 1 else 0.6)
+                now = r.position()["yaw_deg"]
+                res = r.mv.js.send({"cmd": "turn", "deg": round((step - now + 180.0) % 360.0 - 180.0, 1)}) or {}
+                if not res.get("ok"):
+                    print(f"[Walker] turn が通らない {res} — goto(facing) で回します", flush=True)
+                    res = r.goto(x, y, facing=step) or {}
+                if res.get("ok") and self._wait_yaw(r, step, tol_deg=min(15.0, step_deg / 2.0),
+                                                    abort=lambda: self._turn_abort or seq() != stop_seq):
+                    reached = True
+                    break
+                if seq() != stop_seq:
+                    return {**res, "ok": False, "reason": "stopped"}
+                if attempt == 1:
+                    print(f"[Walker] facing {step:.0f}° が届かない — 再送します", flush=True)
+            if reached:
+                continue
+            if self._turn_abort:
+                return {**res, "ok": False, "reason": "aborted"}
+            # mv.turn_to は運営 PC で 190-200s ブロックした回があった。
+            # 対話を止めないよう別スレッドで投げ、こちらは yaw だけを最大 6s 見張る。
+            # ponytail: 取り残されたスレッドは次の指令まで残る。頻発するなら turn_to を外す。
+            def _turn_to(s=step):
+                try:
+                    r.mv.turn_to(s)
+                except Exception as e:  # noqa: BLE001
+                    print(f"[Walker] mv.turn_to({s:.0f}) 失敗: {e}")
+            if not getattr(r, "_real", False) or _bridge_vel(r):
+                threading.Thread(target=_turn_to, daemon=True, name="mjlab-turn_to").start()
+            if not self._wait_yaw(r, step, timeout=6.0):
+                return {**res, "ok": False, "reason": "yaw_not_reached"}
+            res = {**res, "ok": True, "via": "turn_to"}
+        return res
+
+    @_holds_move_lock
+    def _turn(self, deg: float, label: str) -> bool:
+        r = robot()
+        self._move_active.set()
+        try:
+            if _bridge_vel(r):
+                res = r.mv.turn(deg)          # 3D sim の bridge: 速度指令が通るので run_all と同じ閉ループ旋回
+            elif getattr(r, "_real", False) or ROBOT_REAL_LIKE_SIM:
+                p = r.position()
+                target = p["yaw_deg"] + deg
+                res = self.turn_real(r, target)
+            else:
+                res = r.mv.turn(deg)
+        finally:
+            self._move_active.clear()
+        ok = bool((res or {}).get("ok"))
+        self._sync_facing()
+        print(f"[Walker] {label}旋回 {deg:+.0f}° → {math.degrees(self._facing_angle):.0f}°")
+        return ok
+
+    def turn_left(self, steps: int = 1) -> bool:
+        return self._turn(max(1, int(steps)) * TURN_STEP_DEG, "左")
+
+    def turn_right(self, steps: int = 1) -> bool:
+        return self._turn(-max(1, int(steps)) * TURN_STEP_DEG, "右")
+
+    def stop(self):
+        """進行中の移動を確実に止める。
+
+        `stop_move()` は「次の移動指令」でフラグが消えるため、1 回だけ呼んでも
+        黙って無視されることがある(MIGRATION.md §3.1)。移動スレッドが終わるまで
+        50ms 間隔で呼び続ける。"""
+        self._stop_seq += 1
+        self._cancel_action(wait=False)
+        r = robot()
+        r.stop_move()
+        if self._stopper is not None and self._stopper.is_alive():
+            return
+        def _keep_stopping(deadline=time.time() + 30.0):
+            while self._move_active.is_set() and time.time() < deadline:
+                try:
+                    r.stop_move()
+                except Exception:  # noqa: BLE001
+                    break
+                time.sleep(0.05)
+        self._stopper = threading.Thread(target=_keep_stopping, daemon=True,
+                                         name="mjlab-stop")
+        self._stopper.start()
+        print("[Walker] 停止")
+
+    # ── 旧コードが呼ぶが新スタックでは不要な整定処理 ─────────
+    def settle_facing(self, settle_s: float = 0.0) -> bool:
+        return True
+
+    def micro_align(self) -> bool:
+        return True
+
+
+# ── ナビゲータ(旧 GridNavigator 互換) ─────────────────────────
+
+class MjlabNavigator:
+    """旧 `GridNavigator` の呼び出し面を、新 world メートル座標で再現する。
+
+    `goto()` の引数は **新 world のメートル**(対話側 `_NAMED_LOCATIONS` を
+    新座標へ書き換え済み)。1m 格子なので整数を渡せば床の青い円に一致する。"""
+
+    def __init__(self, walker: "MjlabWalker", grid: Optional[dict] = None,
+                 start_x: float = 0.0, start_y: float = 0.0):
+        self._walker = walker
+        self._grid = grid if grid is not None else build_grid()
+        self._xi = int(round(start_x))   # 属性名は旧コード互換(実体は world x)
+        self._yi = int(round(start_y))   # 同上(実体は world y)
+        self.real_x: float = float(start_x)
+        self.real_y: float = float(start_y)
+        self.real_z: float = 0.79
+        self.real_pos_synced: bool = False
+        self.real_yaw: float = 0.0
+        self.real_yaw_synced: bool = False
+        self._replan_log = None   # 経路を引き直したときに呼ぶ記録の関数
+
+    @property
+    def cell(self) -> tuple:
+        """最寄りの格子点(= メートルの整数値)。旧コードの `cell` と同じ使い方。"""
+        return (self._xi, self._yi)
+
+    @property
+    def world_pos(self) -> tuple:
+        if self.real_pos_synced:
+            return (self.real_x, self.real_y)
+        return (float(self._xi), float(self._yi))
+
+    def _reported_xy(self, r) -> tuple:
+        """機体がいま報告している位置。読めなければ world_pos。"""
+        try:
+            p = r.position()
+            return (p["x"], p["y"])
+        except Exception:  # noqa: BLE001
+            return self.world_pos
+
+    @_holds_move_lock
+    def face_direction(self, target_deg: float, step_deg: Optional[float] = None) -> bool:
+        """絶対方位 target_deg [度] を向く(公式 API の閉ループ旋回)。"""
+        r = robot()
+        t0 = time.time()
+        self._walker._move_active.set()
+        try:
+            if _bridge_vel(r):
+                res = r.mv.turn_to(float(target_deg))   # 3D sim の bridge: run_all と同じ閉ループ旋回
+            elif getattr(r, "_real", False) or ROBOT_REAL_LIKE_SIM:
+                res = self._walker.turn_real(r, float(target_deg), step_deg=step_deg)
+                self._walker._move_end_t = time.time()
+            else:
+                res = r.mv.turn_to(float(target_deg))
+        finally:
+            self._walker._move_active.clear()
+        ok = bool((res or {}).get("ok"))
+        self._walker._sync_facing()
+        print(f"[Nav] 向き変更 → {target_deg:.0f}°  結果={ok}  {time.time() - t0:.1f}秒 {res.get('reason', '') if isinstance(res, dict) else ''}")
+        return ok
+
+    def _goto_vel_leg(self, r, lx: float, ly: float, facing: Optional[float]) -> dict:
+        """実機ブリッジ経路 × 3D sim: bridge の goto を使わず、公式 api.goto の sim 分岐(api.py 279–305 行)と
+        同じ手順をこちらで回す — 什器を plan_legs で迂回し、mv.route(速度指令の閉ループ、到着判定 0.25 m、
+        最終区間で向きも合わせる)で歩く。速度指令は bridge の `vel` 口から内部 sim へそのまま届く。
+        run_all(sim 直結)と同じコード・同じ速度段なので、歩き方・転向・到着精度が揃い、区間ごとの静止待ちも要らない。"""
+        from mjlab_ctrl import mjlab_move  # noqa: PLC0415
+        if mjlab_move._clearance(float(lx), float(ly))[0] < mjlab_move.CLEAR_R:
+            return {"ok": False, "reason": "keepout", "pos_err_max": None,
+                    "error": f"({lx}, {ly}) は立入禁止域(什器の中)"}
+        st = r.mv.state(timeout=2.0)
+        if st is None:
+            return {"ok": False, "error": "no telemetry", "pos_err_max": None}
+        pts = mjlab_move.plan_legs([(st["pos"][0], st["pos"][1]), (float(lx), float(ly))])
+        legs = [tuple(p) for p in pts[1:]]
+        if legs:
+            legs[-1] = (legs[-1][0], legs[-1][1], facing)
+        t0 = time.time()
+        res = r.mv.route(legs, pos_tol=0.25) or {}
+        res["ok"] = all(l.get("ok") for l in res.get("legs", [])) if "legs" in res else res.get("ok", True)
+        print(f"[Nav] vel-route({lx:+.1f},{ly:+.1f}) 戻り値: ok={res.get('ok')} canceled={res.get('canceled')} "
+              f"err={res.get('pos_err_max')} yaw_err={res.get('yaw_err_max')} legs={len(legs)} "
+              f"elapsed={time.time() - t0:.1f}", flush=True)
+        return res
+
+    def _goto_real_leg(self, r, lx: float, ly: float, facing: Optional[float]) -> dict:
+        def _pos():
+            p = r.position(); return p["x"], p["y"]
+        resend_left, cont_left = 1, 2     # 「動き出さない」再送 1 回、「途中で止まった」続き 2 回
+        while True:
+            _settle(r, still_s=0.3 if time.time() - self._walker._move_end_t > 3.0 else 1.5)      # (1) bridge 側の前の goto スレッド(hold・転向を含む)が終わるまで待つ
+            sx, sy = _pos()
+            box: list = [None]
+            th = threading.Thread(target=lambda: box.__setitem__(0, r.goto(lx, ly, facing=facing)),
+                                  daemon=True, name="mjlab-goto-leg")
+            th.start()
+            # (2) 送った後 6s 以内に 0.10m 動かず、まだ目標から 0.3m 以上あれば取り消して再送
+            t0 = time.time(); moved = False
+            while th.is_alive() and time.time() - t0 < 6.0:
+                time.sleep(0.25)
+                x, y = _pos()
+                if math.hypot(x - sx, y - sy) >= 0.10:
+                    moved = True; break
+            if th.is_alive() and not moved and math.hypot(sx - lx, sy - ly) > 0.3 and resend_left > 0:
+                resend_left -= 1
+                print(f"[Nav] 区間 ({lx:+.1f},{ly:+.1f}): 6s 動かない — 取り消して再送します", flush=True)
+                r.stop_move()
+                th.join(timeout=5.0)
+                self._walker._move_end_t = time.time()
+                continue
+            th.join()
+            self._walker._move_end_t = time.time()
+            raw = box[0] or {}
+            print(f"[Nav] goto({lx:+.1f},{ly:+.1f}) 戻り値: ok={raw.get('ok')} "
+                  f"reason={raw.get('reason')} error={raw.get('error')} err={raw.get('pos_err_max')} "
+                  f"wp={raw.get('wp')} elapsed={raw.get('elapsed')}", flush=True)
+            if raw.get("error") == "bridge 応答なし":
+                seen = self._wait_lost_reply(r, lx, ly, sx, sy)
+                print(f"[Nav] goto の返事なし — 位置で判定: {seen}", flush=True)
+                if seen is None:
+                    if resend_left > 0:
+                        resend_left -= 1
+                        continue
+                else:
+                    raw = seen
+            # 途中で止まった(橋の安全停止など)と api が「静止=到着」と誤判定し ok=False で返る。
+            # sim の route は目標まで詰め直すので、同じく 1 回だけ続きを送る(取り消し以外)。
+            if (not raw.get("ok") and raw.get("reason") != "canceled" and not raw.get("error")
+                    and cont_left > 0):
+                x, y = _pos()
+                if math.hypot(x - lx, y - ly) > 0.3:
+                    cont_left -= 1
+                    print(f"[Nav] 区間 ({lx:+.1f},{ly:+.1f}): 途中で止まった(残り "
+                          f"{math.hypot(x - lx, y - ly):.2f}m) — 続きを送ります", flush=True)
+                    continue
+            return raw
+
+    @staticmethod
+    def _wait_lost_reply(r, lx: float, ly: float, sx: float, sy: float,
+                         start_s: float = 2.0, still_s: float = 1.0, limit_s: float = 60.0) -> Optional[dict]:
+        """goto の返事が来なかった後、位置を見て結果を決める。動き出さなければ None(goto は届いていない)。
+        動いたら止まるまで待ち、目標から 0.3 m 以内なら ok。取り消しは reason='canceled'。"""
+        t0 = still_t = time.time()
+        px, py, moved = sx, sy, False
+        while time.time() - t0 < limit_s:
+            time.sleep(0.25)
+            if r.mv.cancel_ev.is_set():
+                return {"ok": False, "reason": "canceled"}
+            p = r.position()
+            x, y = p["x"], p["y"]
+            if math.hypot(x - px, y - py) > 0.02:
+                px, py, still_t = x, y, time.time()
+            moved = moved or math.hypot(x - sx, y - sy) >= 0.10
+            if not moved and time.time() - t0 >= start_s:
+                return None
+            if moved and time.time() - still_t >= still_s:
+                break
+        return {"ok": math.hypot(px - lx, py - ly) <= 0.3, "lost_reply": True,
+                "pos_err_max": math.hypot(px - lx, py - ly)}
+
+    def _start_toward_path(self, r, cx: float, cy: float, legs: list,
+                           blocked: Optional[set], user_xy: Optional[tuple] = None) -> list:
+        def clear(ax, ay, bx, by) -> bool:
+            n = max(1, int(math.hypot(bx - ax, by - ay) / 0.1))
+            for i in range(n + 1):
+                px, py = ax + (bx - ax) * i / n, ay + (by - ay) * i / n
+                if not is_legal(px, py):
+                    return False
+                if any(math.hypot(px - ux, py - uy) < 0.75 for ux, uy in (blocked or ())):
+                    return False
+                if user_xy is not None and math.hypot(px - user_xy[0], py - user_xy[1]) < USER_PATH_CLEAR_M:
+                    return False
+            return True
+        if len(legs) >= 2:
+            (ax, ay), (bx, by) = legs[0], legs[1]
+            a0 = venue.heading(ay - cy, ax - cx)
+            a1 = venue.heading(by - cy, bx - cx)
+            if abs(math.remainder(a1 - a0, 2 * math.pi)) > math.radians(60) and clear(cx, cy, bx, by):
+                print(f"[Nav] 第1区間 ({ax:+.0f},{ay:+.0f}) は進む向きと逆なので省き、"
+                      f"({bx:+.0f},{by:+.0f}) へ直接向かいます", flush=True)
+                legs = legs[1:]
+        if user_xy is not None and legs:
+            ub = venue.heading(user_xy[1] - cy, user_xy[0] - cx)
+            avoid = math.radians(USER_AVOID_DEG)
+            def off_user(px, py):
+                return abs(math.remainder(venue.heading(py - cy, px - cx) - ub, 2 * math.pi))
+            if off_user(*legs[0]) < avoid:
+                gx, gy = legs[-1]
+                best = None
+                for px, py in _GRID.values():
+                    d = math.hypot(px - cx, py - cy)
+                    if not (0.5 <= d <= 1.6) or off_user(px, py) < avoid or not clear(cx, cy, px, py):
+                        continue
+                    rest = plan_path(px, py, gx, gy, blocked=blocked)
+                    if not rest:
+                        continue
+                    pts = [(px, py)] + [(float(a), float(b)) for a, b in rest[1:]]
+                    cost = d + sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts, pts[1:]))
+                    if best is None or cost < best[0]:
+                        best = (cost, pts)
+                if best is not None:
+                    print(f"[Nav] 第1区間が部長の方向({math.degrees(off_user(*legs[0])):.0f}° 差)なので、"
+                          f"部長のいない ({best[1][0][0]:+.0f},{best[1][0][1]:+.0f}) へ歩き出します", flush=True)
+                    legs = best[1]
+                else:
+                    print("[Nav] 部長のいない方へ歩き出せる格子点がありません — 経路どおり歩きます", flush=True)
+        lx, ly = legs[0]
+        if math.hypot(lx - cx, ly - cy) < 0.3:
+            return legs
+        try:
+            yaw = float(r.position()["yaw_deg"])
+        except Exception:  # noqa: BLE001
+            yaw = math.degrees(self.real_yaw)
+        bearing = venue.bearing_after_turn(cx, cy, yaw, lx, ly)
+        err = abs(math.remainder(bearing - yaw, 360.0))
+        near = user_xy is None or math.hypot(user_xy[0] - cx, user_xy[1] - cy) < float(
+            os.environ.get("ROBOT_PRETURN_USER_M") or 1.5)
+        if near and err >= float(os.environ.get("ROBOT_PRETURN_DEG") or 20):
+            print(f"[Nav] 歩き出す前に進む向き {bearing:.0f}° へ向きます(いまの向きから {err:.0f}°)",
+                  flush=True)
+            self.face_direction(bearing)
+        return legs
+
+    def _run_leg(self, r, lx: float, ly: float, facing: Optional[float]) -> dict:
+        """1 区間を歩く。"""
+        if _bridge_vel(r):
+            return self._goto_vel_leg(r, lx, ly, facing)
+        if getattr(r, "_real", False) or ROBOT_REAL_LIKE_SIM:
+            return self._goto_real_leg(r, lx, ly, facing)
+        return r.goto(lx, ly, facing=facing)
+
+    def _legs_avoiding(self, cx: float, cy: float, tx: float, ty: float,
+                       blocked: Optional[set], user_xy: tuple, yaw_deg: Optional[float] = None) -> list:
+        """部長の推定位置の周り(ROBOT_USER_PATH_CLEAR_M 以内の格子点)を塞いで A* を引き直す。"""
+        path = plan_path(cx, cy, tx, ty, blocked=_user_cells(user_xy, blocked), yaw_deg=yaw_deg,
+                         arrive_r=getattr(self, "_arrive_r", ARRIVE_R), user_xy=user_xy)
+        if path and math.hypot(path[0][0] - cx, path[0][1] - cy) < 0.3:
+            path = path[1:]
+        return [(float(px), float(py)) for px, py in path]
+
+    @staticmethod
+    def _print_path(cx: float, cy: float, legs: list, blocked: Optional[set]) -> None:
+        print("[経路] " + json.dumps(
+            {"kind": "nav_path",
+             "points": [[round(cx, 2), round(cy, 2)]] + [[lx, ly] for lx, ly in legs],
+             "blocked": [[int(bx), int(by)] for bx, by in (blocked or ())]}),
+            flush=True)
+
+    @_holds_move_lock
+    def goto(self, x: float, y: float,
+             facing_deg: Optional[float] = None,
+             blocked: Optional[set] = None,
+             user_fn=None, deadline: Optional[float] = None,
+             arrive_r: Optional[float] = None) -> "GotoResult":
+        """新 world 座標 (x, y) [m] へ移動する。
+
+        戻り値は `GotoResult`(dict のサブクラス)。**真偽値は `ok` に従う**ので
+        `bool(result)` / `if nav.goto(...)` は旧来どおり書ける。精度が要るときは
+        `res["pos_err_max"]` を読むこと。
+        `blocked`: この移動の経路計画で避ける格子点(例: 部長がいる waypoint)。
+        `user_fn`: 部長の推定位置 `(x, y, age_s)` か None を返す関数。渡すと、
+        歩き出しを部長のいない方へ向け、歩行中に部長が経路へ寄ったら経路を引き直す。
+        目的地から ARRIVE_R 以内に入ったらそこで止まり完了。`deadline`(time.monotonic())を過ぎたら
+        その場で止まり、`ok=True, stopped_short=True` を返す。
+        `arrive_r`: この移動だけの到着の範囲 [m]。None なら ARRIVE_R。
+        """
+        tx, ty = snap_to_legal(float(x), float(y))
+        self._arrive_r = ARRIVE_R if arrive_r is None else float(arrive_r)
+        r = robot()
+        if math.hypot(self.world_pos[0] - tx, self.world_pos[1] - ty) <= self._arrive_r:
+            return GotoResult({"ok": True, "pos_err_max": None})
+        stop_seq = self._walker._stop_seq
+        print(f"[Nav] → ({tx:+.1f},{ty:+.1f})"
+              + (f"  向き={facing_deg:.0f}°" if facing_deg is not None else ""))
+
+        cx, cy = self.world_pos
+        legs = [(tx, ty)]
+        try:
+            yaw0 = float(r.position()["yaw_deg"])
+        except Exception:  # noqa: BLE001
+            yaw0 = None
+        if os.environ.get("ROBOT_PATH_PLAN", "1") != "0":
+            if blocked:
+                print("[Nav] 経路計画で避ける格子点(部長の waypoint): "
+                      + " ".join(f"({bx:+.0f},{by:+.0f})" for bx, by in blocked))
+            path = plan_path(cx, cy, tx, ty, blocked=blocked, yaw_deg=yaw0, arrive_r=self._arrive_r)
+            if path:
+                # 先頭ノードが現在地とほぼ同じなら省く(その場で足踏みさせない)
+                if math.hypot(path[0][0] - cx, path[0][1] - cy) < 0.3:
+                    path = path[1:]
+                if path:
+                    legs = [(float(px), float(py)) for px, py in path]
+                    # 実目標が格子点そのものでない場合も snap 済みなので path 終端=目標
+                if len(legs) > 1:
+                    route = "→".join(f"({px:+.0f},{py:+.0f})" for px, py in legs)
+                    print(f"[Nav] 経路確保: ({cx:+.1f},{cy:+.1f})→{route}"
+                          f"  ({len(legs)}区間・A*)")
+            else:
+                print("[Nav] ⚠ 経路が見つからないため直行します(格子分断?)")
+        if not legs:
+            legs = [(tx, ty)]
+        user_xy = _fresh_user(user_fn, USER_AVOID_FRESH_S)
+        if user_xy is not None and os.environ.get("ROBOT_PATH_PLAN", "1") != "0":
+            legs = self._legs_avoiding(cx, cy, tx, ty, blocked, user_xy, yaw0) or legs
+        def untimed(fn):
+            nonlocal deadline
+            t = time.monotonic()
+            out = fn()
+            if deadline is not None:
+                deadline += time.monotonic() - t
+            return out
+
+        if os.environ.get("ROBOT_PRETURN", "1") != "0":
+            legs = untimed(lambda: self._start_toward_path(r, cx, cy, legs, _user_cells(user_xy, blocked), user_xy))
+        self._print_path(cx, cy, legs, _user_cells(user_xy, blocked))
+
+        drift_n = 0
+
+        def replan_if_drifted(ax: float, ay: float, where: str, seg_end: Optional[tuple] = None) -> Optional[list]:
+            """今の位置が、この区間の始まるはずの点 (ax, ay)(seg_end があれば線分 (ax, ay)→seg_end)から
+            DRIFT_REPLAN_M 以上離れていれば、目的地 (tx, ty) はそのままで今の位置から引き直した経路を返す。
+            離れていなければ None。"""
+            nonlocal drift_n
+            if DRIFT_REPLAN_M <= 0 or drift_n >= DRIFT_REPLAN_MAX:
+                return None
+            try:
+                p = r.position(); px, py, pyaw = p["x"], p["y"], p.get("yaw_deg")
+            except Exception:  # noqa: BLE001
+                (px, py), pyaw = self.world_pos, None
+            off = (_dist_m(px, py, ax, ay) if seg_end is None
+                   else _off_path_m(px, py, ax, ay, seg_end[0], seg_end[1]))
+            if off < DRIFT_REPLAN_M or math.hypot(px - tx, py - ty) <= self._arrive_r:
+                return None
+            drift_n += 1
+            u = _fresh_user(user_fn, USER_AVOID_FRESH_S)
+            new = (self._legs_avoiding(px, py, tx, ty, blocked, u, pyaw) if u is not None else None)
+            if not new:
+                path = plan_path(px, py, tx, ty, blocked=blocked, yaw_deg=pyaw, arrive_r=self._arrive_r)
+                if path and math.hypot(path[0][0] - px, path[0][1] - py) < 0.3:
+                    path = path[1:]
+                new = [(float(a), float(b)) for a, b in path] or [(tx, ty)]
+            print(f"[Nav] {where}で経路から {off:.2f} m ずれました — 目的地 ({tx:+.1f},{ty:+.1f}) へ"
+                  f"今の位置 ({px:+.1f},{py:+.1f}) から引き直します(#{drift_n})", flush=True)
+            self._print_path(px, py, new, _user_cells(u, blocked))
+            if self._replan_log is not None:
+                self._replan_log({"drift_m": round(off, 2), "where": where, "robot_xy": [round(px, 2), round(py, 2)],
+                                  "n": drift_n, "legs": [[round(a, 1), round(b, 1)] for a, b in new]})
+            return new
+
+        seg_start = (cx, cy)
+        new = replan_if_drifted(cx, cy, "歩き出し")
+        if new:
+            legs = new
+            seg_start = self._reported_xy(r)
+
+        raw: Optional[dict] = None
+        planned_for = user_xy            # この経路を引いたときの部長の位置
+        replans, last_replan = 0, 0.0
+        self._walker._move_active.set()
+        try:
+            i = 0
+            ended = None
+            stopped = False
+            while i < len(legs):
+                if self._walker._stop_seq != stop_seq:      # 向き直しや角の旋回の最中に制止された
+                    stopped = True
+                    break
+                if deadline is not None and time.monotonic() >= deadline:
+                    ended = "time"
+                    break
+                lx, ly = legs[i]
+                last = (i == len(legs) - 1)
+                if i > 0 and getattr(r, "_real", False):
+                    p = r.position()
+                    bearing = venue.bearing_after_turn(p["x"], p["y"], p["yaw_deg"], lx, ly)
+                    if abs((bearing - p["yaw_deg"] + 180.0) % 360.0 - 180.0) >= float(os.environ.get("ROBOT_PRETURN_DEG") or 20):
+                        untimed(lambda: self._walker.turn_real(r, bearing, step_deg=360.0))
+                        if self._walker._stop_seq != stop_seq:
+                            stopped = True
+                            break
+                        # 角の向き変えでずれていれば、残りの経路を今の位置から引き直す
+                        new = replan_if_drifted(legs[i - 1][0], legs[i - 1][1], "角の向き変え")
+                        if new:
+                            legs, i, seg_start = new, 0, self._reported_xy(r)
+                            continue
+                a0 = seg_start if i == 0 else legs[i - 1]
+                # facing は最終区間のみ。中間 waypoint では進行方向のまま歩かせる
+                box: list = [None]
+                th = threading.Thread(target=lambda a=lx, b=ly, f=(facing_deg if last else None):
+                                      box.__setitem__(0, self._run_leg(r, a, b, f)),
+                                      daemon=True, name="mjlab-leg")
+                th.start()
+                conflict = None
+                drifted = False
+                while th.is_alive():
+                    th.join(0.25)
+                    if deadline is not None and time.monotonic() >= deadline:
+                        ended = "time"
+                        break
+                    if math.hypot(self.world_pos[0] - tx, self.world_pos[1] - ty) <= self._arrive_r:
+                        ended = "circle"
+                        break
+                    if (DRIFT_REPLAN_M > 0 and drift_n < DRIFT_REPLAN_MAX and self._walker._stop_seq == stop_seq
+                            and _off_path_m(*self._reported_xy(r), a0[0], a0[1], lx, ly) >= DRIFT_REPLAN_M):
+                        drifted = True
+                        break
+                    if (user_fn is None or replans >= USER_REPLAN_MAX
+                            or time.monotonic() - last_replan < USER_REPLAN_GAP_S
+                            or self._walker._stop_seq != stop_seq):
+                        continue
+                    u = _fresh_user(user_fn, USER_REPLAN_FRESH_S)
+                    if u is None:
+                        continue
+                    moved = planned_for is None or math.hypot(u[0] - planned_for[0], u[1] - planned_for[1]) > 0.4
+                    pos = self.world_pos
+                    if moved and _path_near(pos, legs[i:], u, USER_PATH_CLEAR_M, skip_goal_m=0.6):
+                        conflict = u
+                        break
+                if ended:
+                    t_stop = time.time()
+                    while th.is_alive() and time.time() - t_stop < 6.0:
+                        r.stop_move()
+                        th.join(0.05)
+                    break
+                if drifted:
+                    t_stop = time.time()
+                    while th.is_alive() and time.time() - t_stop < 6.0:
+                        r.stop_move()
+                        th.join(0.05)
+                    new = replan_if_drifted(a0[0], a0[1], "歩行の途中", seg_end=(lx, ly))
+                    if new:
+                        legs, i, seg_start = new, 0, self._reported_xy(r)
+                        continue
+                    # 止めた後に測ると 0.5 m を切っていた: 同じ区間を歩き直す(回数は数え、繰り返しを止める)
+                    drift_n += 1
+                    continue
+                if conflict is not None:
+                    replans += 1
+                    last_replan = time.monotonic()
+                    t_stop = time.time()
+                    while th.is_alive() and time.time() - t_stop < 6.0:
+                        r.stop_move()
+                        th.join(0.05)
+                    try:
+                        p = r.position(); cx, cy = p["x"], p["y"]
+                    except Exception:  # noqa: BLE001
+                        cx, cy = self.world_pos
+                    print(f"[Nav] 部長が経路に寄った({conflict[0]:+.1f},{conflict[1]:+.1f}) — "
+                          f"経路を引き直します(#{replans})", flush=True)
+                    if math.hypot(cx - tx, cy - ty) <= self._arrive_r:
+                        ended = "circle"
+                        break
+                    new = self._legs_avoiding(cx, cy, tx, ty, blocked, conflict) or legs[i:]
+                    new = untimed(lambda n=new, c=conflict, a=cx, b=cy: self._start_toward_path(r, a, b, n, _user_cells(c, blocked), c))
+                    self._print_path(cx, cy, new, _user_cells(conflict, blocked))
+                    if self._replan_log is not None:
+                        self._replan_log({"user_xy": [round(conflict[0], 2), round(conflict[1], 2)],
+                                          "robot_xy": [round(cx, 2), round(cy, 2)], "n": replans,
+                                          "legs": [[round(a, 1), round(b, 1)] for a, b in new]})
+                    legs, i, planned_for, seg_start = new, 0, conflict, (cx, cy)
+                    continue
+                raw = box[0]
+                # 実機経路の goto は到着で返り、facing の転向は橋が後から行う。待たないと
+                # 直後の正対(YOLO 探索)の向き指令が転向を上書きする。
+                # (vel-route は route が向きまで合わせて返るので対象外)
+                if (last and facing_deg is not None and (raw or {}).get("ok") and not _bridge_vel(r)
+                        and (getattr(r, "_real", False) or ROBOT_REAL_LIKE_SIM)):
+                    # まず橋自身の到着後転向を待つ(途中で向き指令を送ると橋が転向ごと取り消す)。
+                    # 届かなければ、sim の route と同じ
+                    # 「到着時に向きも合っている」を保証するため、段分け+到達待ちの転向で仕上げる。
+                    if not self._walker._wait_yaw(r, float(facing_deg), timeout=20.0):  # 180° ≈ 12 s
+                        self._walker.turn_real(r, float(facing_deg), step_deg=360.0)
+                if not (raw or {}).get("ok"):
+                    print(f"[Nav] ✗ 区間 {i + 1}/{len(legs)} "
+                          f"({lx:+.1f},{ly:+.1f}) で失敗 — 中断")
+                    break
+                i += 1
+            if stopped:
+                print("[Nav] 制止されたので歩きません", flush=True)
+                raw = {"ok": False, "reason": "stopped", "pos_err_max": None}
+            if ended or not (raw or {}).get("ok"):
+                try:
+                    r.stop_move()
+                except Exception as e:  # noqa: BLE001
+                    print(f"[Nav] 止める指令を送れません: {e}", flush=True)
+            if ended:
+                print(f"[Nav] 歩行を終えます({'時間' if ended == 'time' else '到着範囲に入った'})", flush=True)
+                raw = {"ok": True, "stopped_short": ended == "time", "pos_err_max": None}
+        finally:
+            self._walker._move_active.clear()
+            # 歩行が終わったら(成否によらず)予定経路の表示を消す
+            print('[経路] {"kind": "nav_path_clear"}', flush=True)
+        res = GotoResult(raw or {})
+        try:
+            p = r.position()
+            self.real_x, self.real_y = p["x"], p["y"]
+            self.real_yaw = math.radians(p["yaw_deg"])
+            self.real_pos_synced = self.real_yaw_synced = True
+            self._xi, self._yi = int(round(p["x"])), int(round(p["y"]))
+            self._walker._facing_angle = self.real_yaw
+        except Exception:  # noqa: BLE001
+            pass
+        err = res.get("pos_err_max")
+        print(f"  {'✓ 到着' if res else '✗ 未到達'} "
+              f"({self.real_x:+.2f},{self.real_y:+.2f}) "
+              f"誤差={'―' if err is None else f'{err:.2f}m'}")
+        return res
+
+
+# ── 姿勢ポーラ(旧 RobotPoseSubscriber 互換) ───────────────────
+
+class MjlabPosePoller:
+    """旧 `RobotPoseSubscriber`(ZMQ 5557 購読)の置き換え。
+
+    新スタックに姿勢の PUB 配信は無いので、`Robot.position()` を一定周期で
+    叩いてナビゲータへ同期する。公開する属性の形は旧クラスと同じ
+    (`user_x` / `user_y` / `user_yaw`)。
+
+    **部長(user model)の位置は公式 API では取得できない**
+    (`UserModel.pose()` は競技では RuntimeError)。そこで既定では
+    `user_estimator.UserPositionEstimator`(一人称カメラ + VLM)の推定値を
+    `user_x` / `user_y` / `user_yaw` へ流し込む。推定器を渡さなければ従来どおり
+    None のままで、対話側は既存の None チェックで縮退する。
+    出所は常に推定(`user_source="vision"`)。実測の経路は持たない。
+
+    推定値には由来が付く。`user_source` は "vision"(推定) / "sim"(実測) / None、
+    `user_conf` は 0〜1 の自信度、`user_age` はその値を得てからの経過秒。
+    LLM へ渡す文言(`_spatial_summary`)と WebUI 配信(`pose_publisher`)は
+    これを見て「実測ではなく推定」と明示する。"""
+
+    def __init__(self, navigator: "MjlabNavigator", grid: Optional[dict] = None,
+                 period_s: float = 0.2):
+        self._nav = navigator
+        self._grid = grid if grid is not None else build_grid()
+        self._period = period_s
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True,
+                                        name="mjlab-pose")
+        self.user_x: Optional[float] = None      # 最寄り waypoint へ丸めた推定(既定)
+        self.user_y: Optional[float] = None
+        self.user_raw_x: Optional[float] = None  # 丸める前の生の推定値
+        self.user_raw_y: Optional[float] = None
+        self.user_yaw: Optional[float] = None
+        #: 部長の位置の由来。"vision"=一人称カメラからの推定 / "sim"=実測 / None=不明
+        self.user_source: Optional[str] = None
+        #: 推定の自信度 0.0〜1.0(実測のときは 1.0)
+        self.user_conf: float = 0.0
+        #: その値を得てからの経過秒(実測のときは 0.0)
+        self.user_age: float = 0.0
+        #: 体の向きの出所。"vlm"=映像から直接推定 / "assumed"=ロボットを見ている仮定。
+        self.user_yaw_source: str = "assumed"
+        self.user_yaw_conf: float = 0.0
+        self.user_distance_m: Optional[float] = None
+        self.user_bearing_deg: Optional[float] = None
+        self.user_cell: Optional[tuple] = None
+        self.user_body_yaw: Optional[float] = None
+        self.user_head_yaw: Optional[float] = None
+        self.user_head_src: Optional[str] = None
+        self.user_head_profile: bool = False
+        self.user_dist_src: Optional[str] = None
+        # 部長の位置は常に推定のみ。実測(UserModel.pose())は競技で使えないので
+        # このクラスからは扱わない。
+        self._estimator = None
+
+    def set_user_estimator(self, estimator) -> None:
+        """部長の位置推定器(`user_estimator.UserPositionEstimator` 互換)を差す。
+
+        `snapshot()` が `{"x","y","yaw","confidence","age"}` か None を返せばよい。
+これが部長の位置の唯一の出所になる。"""
+        self._estimator = estimator
+
+    def user_snapshot(self) -> Optional[dict]:
+        """部長の位置を由来つきで 1 つの dict にして返す(取れないときは None)。
+
+        `pose_publisher.PosePublisher(user_fn=...)` はこれを渡される。実測でも
+        推定でも同じ形になるので、WebUI 側は `source` を見るだけでよい。"""
+        if self.user_x is None or self.user_y is None:
+            return None
+        return {"x": self.user_x, "y": self.user_y, "yaw": self.user_yaw or 0.0,
+                "source": self.user_source or "vision",
+                "confidence": self.user_conf, "age": self.user_age,
+                "yaw_source": self.user_yaw_source,
+                "yaw_confidence": self.user_yaw_conf}
+
+    def start(self):
+        self._thread.start()
+        _log(f"姿勢ポーリング開始 ({1.0 / self._period:.0f}Hz, Robot.position())")
+        if self._estimator is None:
+            _log("部長の位置は公式 API では取得できません "
+                 "(UserModel.pose() は競技では使用不可) — 空間状態は縮退します")
+        else:
+            _log("部長の位置は一人称カメラからの**推定**です(実測ではありません)")
+
+    def stop(self):
+        self._stop.set()
+
+    def _poll_user(self):
+        """部長の位置を取り込む。**出所は一人称カメラ + VLM の推定だけ**。
+
+        * 競技で使える情報 → 対話プログラムが取りに行く
+          (ロボットの位置 `Robot.position()`、一人称カメラ ego_view)
+        * 競技で使えない情報 → **シミュレーション上の UI でのみ扱う**
+          (部長の真の位置・部長一人称 user_eye・部長の操作)
+
+        `UserModel.pose()` は後者で、門はシミュレータ側にあり参加者環境では
+        必ず RuntimeError になる。プログラムに残しておくと「主催者環境では
+        効くかもしれない経路」が混ざり、どの経路で動いたのか分からなくなる。
+        部長の真値が要る検証は WebUI 側(bridge.py)で行うこと。
+        """
+        self._poll_user_estimate()
+
+    def _poll_user_estimate(self):
+        """視覚推定器から部長の位置を取り込む。自信が無ければ None へ戻す。
+
+        **None へ戻すのが正しい**。消費側(`_face_user` / `_spatial_summary` /
+        `point_at("user_gaze")` / アイドル正対)はすべて `user_x is None` で
+        縮退するようにできているので、古い推定を握り続けるより黙って効かなく
+        する方が安全側になる。"""
+        if self._estimator is None:
+            return
+        snap = self._estimator.snapshot()
+        if snap is None:
+            self.user_x = self.user_y = self.user_yaw = None
+            self.user_raw_x = self.user_raw_y = None
+            self.user_source, self.user_conf, self.user_age = None, 0.0, 0.0
+            self.user_yaw_source, self.user_yaw_conf = "assumed", 0.0
+            self.user_distance_m = self.user_bearing_deg = None
+            self.user_cell = None
+            self.user_body_yaw = self.user_head_yaw = self.user_head_src = self.user_dist_src = None
+            self.user_head_profile = False
+            return
+        rx_, ry_ = float(snap["x"]), float(snap["y"])
+        self.user_raw_x, self.user_raw_y = rx_, ry_
+        if os.environ.get("ROBOT_USER_WAYPOINT", "1") != "0":
+            wx_, wy_ = min(_GRID.values(),
+                           key=lambda c: (c[0] - rx_) ** 2 + (c[1] - ry_) ** 2)
+            self.user_x, self.user_y = float(wx_), float(wy_)
+        else:
+            self.user_x, self.user_y = rx_, ry_
+        self.user_yaw = float(snap.get("yaw", 0.0))
+        self.user_source = "vision"
+        self.user_conf = float(snap.get("confidence", 0.0))
+        self.user_age = float(snap.get("age", 0.0))
+        d_ = snap.get("distance_m")
+        self.user_distance_m = float(d_) if d_ is not None else None
+        b_ = snap.get("bearing_deg")
+        self.user_bearing_deg = float(b_) if b_ is not None else None
+        cx_, cy_ = min(_GRID, key=lambda c: (c[0] - rx_) ** 2 + (c[1] - ry_) ** 2)
+        self.user_cell = (int(cx_), int(cy_))
+        self.user_yaw_source = str(snap.get("yaw_source", "assumed"))
+        self.user_yaw_conf = float(snap.get("yaw_confidence", 0.0))
+        by_, hy_ = snap.get("body_yaw"), snap.get("head_yaw")
+        self.user_body_yaw = float(by_) if by_ is not None else None
+        self.user_head_yaw = float(hy_) if hy_ is not None else None
+        self.user_head_src = snap.get("head_src")
+        self.user_head_profile = bool(snap.get("head_profile"))
+        self.user_dist_src = snap.get("dist_src")
+
+    def _run(self):
+        r = robot()
+        while not self._stop.is_set():
+            try:
+                p = r.position()
+                self._nav.real_x = p["x"]
+                self._nav.real_y = p["y"]
+                self._nav.real_yaw = math.radians(p["yaw_deg"])
+                self._nav.real_pos_synced = True
+                self._nav.real_yaw_synced = True
+                cell = (int(round(p["x"])), int(round(p["y"])))
+                if cell in self._grid:
+                    self._nav._xi, self._nav._yi = cell
+                st = r.mv.peek()
+                if st and len(st.get("pos", ())) >= 3:
+                    self._nav.real_z = float(st["pos"][2])
+            except Exception:  # noqa: BLE001  テレメトリ瞬断は次の周期で拾う
+                pass
+            self._poll_user()
+            self._stop.wait(self._period)
+
+
+# ── 身振りプレイヤ(旧 MotionPlayer 互換) ──────────────────────
+
+HAND_NEAR_WAIST_BLOCKED = {
+    "arms_akimbo",
+}
+
+
+class MjlabMotionPlayer:
+    """旧 `MotionPlayer`(ZMQ で pose を流す)の置き換え。`Robot.play_motion()` へ転送。
+
+    * 旧 `play_once()` は再生中なら黙って無視していたが、新 `play_motion()` は
+      再生中に呼ぶと **RuntimeError** を投げる(MIGRATION.md §3.3)。
+      そこで毎回 `motion_status()` を見て、force=True のときだけ `wait_motion()`
+      で待ってから再生する(旧 force の「割り込み」は新スタックでは不可能なので
+      「終わるまで待ってから再生」に読み替える)。
+    * 再生できる ID は `Robot.list_motions()`(= 配布物 data/motions のうち
+      ブラックリスト外)。何が再生できないかは配布物側が決める(こちらで名前を持たない)。"""
+
+    def __init__(self, sock=None, sock_lock=None):
+        self._sock = sock            # 旧シグネチャ互換(使わない)
+        self._sock_lock = sock_lock
+        self._available: Optional[set] = None
+        self._warned: set = set()
+        self._busy_until = 0.0
+        self._dur: dict = {}      # 動作 ID → 秒(play_once に渡された辞書の "dur")
+
+    @staticmethod
+    def _real() -> bool:
+        return bool(getattr(robot(), "_real", False))
+
+    def available(self) -> set:
+        if self._available is None:
+            try:
+                self._available = (set(robot().list_motions())
+                                    - HAND_NEAR_WAIST_BLOCKED)
+            except Exception as e:  # noqa: BLE001
+                _log(f"list_motions() に失敗しました: {e}")
+                self._available = set()
+        return self._available
+
+    def is_playing(self) -> bool:
+        try:
+            if self._real():
+                return time.time() < self._busy_until
+            return robot().motion_status().get("state") == "playing"
+        except Exception:  # noqa: BLE001
+            return False
+
+    @staticmethod
+    def _motion_id(motion) -> str:
+        """load_motions() の辞書、または ID 文字列から動作 ID を取り出す。"""
+        if isinstance(motion, str):
+            return motion
+        return str(motion.get("id") or motion.get("desc") or "")
+
+    def play_once(self, motion, force: bool = False):
+        """動作を 1 回再生する。再生中は無視(force=True なら終わるまで待つ)。"""
+        mid = self._motion_id(motion)
+        if not mid:
+            return
+        if isinstance(motion, dict) and motion.get("dur"):
+            self._dur[mid] = float(motion["dur"])
+        avail = self.available()
+        if avail and mid not in avail:
+            if mid not in self._warned:
+                self._warned.add(mid)
+                _log(f"動作 '{mid}' は新スタックでは再生できません "
+                     f"(腰 pitch 依存などでブラックリスト) — 読み飛ばします")
+            return
+        r = robot()
+        if self.is_playing():
+            if not force:
+                return          # 旧 play_once(force=False) と同じ「黙って無視」
+            self.wait(timeout=15.0)
+        try:
+            res = r.play_motion(mid) or {}
+            if self._real() and res.get("reply"):
+                # 長さが分からない動作は配布物の典型値(3-5s)の上限で見積もる
+                self._busy_until = time.time() + self._dur.get(mid, 5.0) + 0.3
+        except RuntimeError as e:
+            # 直前の motion_status() から再生開始までの隙間で衝突した場合
+            _log(f"'{mid}' の再生を見送りました: {e}")
+        except KeyError as e:
+            _log(f"'{mid}' は存在しません: {e}")
+
+    def wait(self, timeout: float = 30.0):
+        try:
+            if self._real():
+                time.sleep(max(0.0, min(timeout, self._busy_until - time.time())))
+                return None
+            return robot().wait_motion(timeout=timeout)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def stop(self):
+        """再生中の身振りが終わるのを待つ(新 API に中断の口は無い)。"""
+        try:
+            if self.is_playing():
+                self.wait(timeout=10.0)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def send_pose(*a, **kw):
+    """旧 ZMQ 姿勢送信。新スタックには対応する経路が無い。"""
+    _unsupported("send_pose")

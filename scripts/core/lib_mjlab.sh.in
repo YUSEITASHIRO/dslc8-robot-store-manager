@@ -1,0 +1,23 @@
+#!/bin/bash
+#@org 2 2-18 +0
+
+export USER="${USER:-${USERNAME:-$(whoami 2>/dev/null || echo unknown)}}"
+#@org 2 19-19 +0
+
+KOBAS_REPO_ROOT="$REPO_ROOT"
+if [ ! -d "$REPO_ROOT/src/mjlab_ctrl" ]; then
+    if [ -z "${MJLAB_REPO:-}" ]; then
+        MJLAB_REPO="$(cd "$REPO_ROOT/.." && pwd)/_backup/mobile-robot-dialogue-system-20261104"
+    fi
+    if [ ! -d "$MJLAB_REPO/src/mjlab_ctrl" ]; then
+        echo "[mjlab] ERROR: 公式配布物が見つかりません: $MJLAB_REPO" >&2
+        echo "        MJLAB_REPO=/path/to/baseline を指定してください" >&2
+        exit 1
+    fi
+    REPO_ROOT="$(cd "$MJLAB_REPO" && pwd)"
+fi
+export MJLAB_REPO="$REPO_ROOT"
+export KOBAS_REPO_ROOT
+# ─────────────────────────────────────────────────────────────────────
+
+#@org 2 21-153 +0
