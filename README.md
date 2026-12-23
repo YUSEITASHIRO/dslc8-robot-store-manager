@@ -35,6 +35,10 @@ python scripts/fill_organizer_lines.py --init <初期配布のフォルダ> --v0
 
 ヒューマノイドの動作制御のソフトウェアと動作データも配布物に含まれます。このリポジトリには入っていません。
 
+運営は配布物の公開版を GitHub で公開しています: https://github.com/dslcompe/Dialogue_System_Live_Competition_8_humanoid_simulator
+
+公開版だけでは上のコマンドを実行できません。参照する 5 ファイルのうち公開版と一致するのは `scripts/core/lib_mjlab.sh` だけです（2026-12-23 に確認）。
+
 ## 実行
 
 実機とのやり取りには運営の PC と配布物が要ります。配布物が無い環境では動きません。
